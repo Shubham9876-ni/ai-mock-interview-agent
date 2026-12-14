@@ -1,0 +1,38 @@
+[project]
+name = "pipecat-quickstart"
+version = "0.1.0"
+description = "Voice AI bot built with Pipecat"
+# onnxruntime, a pipecat-ai dependency, has no Python 3.15 wheels yet.
+requires-python = ">=3.11,<3.15"
+dependencies = [
+    "alembic>=1.13,<2",
+    "fastapi>=0.115,<1",
+    "jiwer>=4.0.0",
+    "groq>=0.23.0,<2",
+    "pipecat-ai[cartesia,daily,deepgram,groq,runner,silero,webrtc]>=1.12.0",
+    "pipecatcloud",
+    "pydantic>=2.14.4",
+    "pydantic-settings>=2.10,<3",
+    "pymupdf>=2.2",
+    "psycopg[binary]>=3.2,<4",
+    "python-dotenv>=1.2.4",
+    "sqlalchemy>=2.0,<3",
+    "uvicorn[standard]>=0.30,<1",
+    "python-multipart>=0.0.20,<1",
+    "pwdlib[argon2]>=0.2,<1",
+    "pyjwt>=2.10,<3",
+    "email-validator>=2.2,<3",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.27,<1",
+    "pyright>=1.1.404,<2",
+    "pytest>=9.2.0",
+    "ruff>=0.12.11,<1",
+]
+
+[tool.ruff]
+line-length = 100
+[tool.ruff.lint]
+select = ["I", "UP"]

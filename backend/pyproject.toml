@@ -1,0 +1,5 @@
+# Backend-specific tooling only. Runtime dependencies are managed centrally by
+# the existing server/pyproject.toml and server/uv.lock.
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".."]

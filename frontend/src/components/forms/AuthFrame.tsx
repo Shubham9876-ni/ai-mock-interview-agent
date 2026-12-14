@@ -1,0 +1,15 @@
+import type { PropsWithChildren } from "react";
+import { BrainCircuit, Check } from "lucide-react";
+
+export function AuthFrame({ title, subtitle, children, footer }: PropsWithChildren<{ title: string; subtitle: string; footer: React.ReactNode }>) {
+  return <main className="grid min-h-screen bg-white lg:grid-cols-[1.02fr_0.98fr]">
+    <section className="relative hidden overflow-hidden bg-[#102b32] px-12 py-10 text-white lg:flex lg:flex-col lg:justify-between xl:px-20">
+      <div className="absolute -right-32 -top-24 h-[440px] w-[440px] rounded-full border border-teal-200/10" /><div className="absolute -right-16 -top-8 h-[310px] w-[310px] rounded-full border border-teal-200/10" /><div className="absolute -bottom-28 -left-20 h-[350px] w-[350px] rounded-full bg-teal-500/10 blur-3xl" />
+      <div className="relative flex items-center gap-3"><div className="grid h-10 w-10 place-items-center rounded-xl bg-teal-400 text-[#102b32]"><BrainCircuit size={22} /></div><span className="font-semibold">MockMate</span></div>
+      <div className="relative max-w-xl py-16"><div className="mb-6 inline-flex items-center gap-2 rounded-full border border-teal-100/20 bg-white/5 px-3 py-1.5 text-xs font-medium text-teal-100"><span className="h-1.5 w-1.5 rounded-full bg-teal-300" />Practice with purpose</div><h1 className="text-5xl font-semibold leading-[1.08] tracking-tight xl:text-6xl">Walk into your next interview <span className="text-teal-300">ready.</span></h1><p className="mt-6 max-w-lg text-base leading-7 text-teal-50/65">Turn your experience and the role you want into a focused, evidence-based practice plan.</p>
+        <ul className="mt-10 space-y-4 text-sm text-teal-50/80">{["Questions grounded in your actual resume", "Practice tailored to the job description", "Your preparation stays private to your account"].map((item) => <li key={item} className="flex items-center gap-3"><span className="grid h-6 w-6 place-items-center rounded-full bg-teal-300/15 text-teal-200"><Check size={14} /></span>{item}</li>)}</ul>
+      </div><p className="relative text-xs text-teal-100/35">AI Mock Interview Coach · Preparation workspace</p>
+    </section>
+    <section className="flex items-center justify-center px-5 py-12 sm:px-10"><div className="w-full max-w-[420px]"><div className="mb-9 flex items-center gap-3 lg:hidden"><span className="grid h-10 w-10 place-items-center rounded-xl bg-teal-700 text-white"><BrainCircuit size={22} /></span><span className="font-semibold text-slate-900">MockMate</span></div><div className="mb-8"><p className="mb-3 text-xs font-bold uppercase tracking-[0.17em] text-teal-700">Your next step starts here</p><h2 className="text-3xl font-semibold tracking-tight text-slate-900">{title}</h2><p className="mt-2 text-sm leading-6 text-slate-500">{subtitle}</p></div>{children}<div className="mt-7 text-center text-sm text-slate-500">{footer}</div><p className="mt-10 text-center text-xs text-slate-400">By continuing, you agree to use this practice space responsibly.</p></div></section>
+  </main>;
+}
