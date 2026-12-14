@@ -272,7 +272,12 @@ def generate_questions(
             "Your interview session is saved. " if request.interview_id is not None else ""
         )
         if exc.failure_stage == "provider_request":
-            if exc.provider_status is not None and 400 <= exc.provider_status < 500:
+            if exc.provider_status == 413:
+                detail = (
+                    "The resume and job description are too large for question generation. "
+                    f"{saved_note}Shorten the source documents and retry."
+                )
+            elif exc.provider_status is not None and 400 <= exc.provider_status < 500:
                 detail = (
                     f"The question provider rejected the request (HTTP {exc.provider_status}). "
                     f"{saved_note}Check provider configuration or retry."
