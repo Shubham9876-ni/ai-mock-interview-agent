@@ -7,6 +7,7 @@ from modules.document_ingestion import (
     CandidateProfile,
     create_candidate_profile,
     create_resume_chunks,
+    extract_inline_skills,
     extract_pdf_text,
     extract_resume_text,
     extract_text_file,
@@ -275,3 +276,110 @@ def test_ingestion_summary_contains_requested_counts(tmp_path, resume_text):
     assert "Projects: 2" in summary
     assert "Target role: Data Engineer" in summary
     assert f"Resume chunks: {len(resume.chunks)}" in summary
+
+
+# H5: skills written after a label such as "Key Skills:" -----------------------
+
+
+def _profile_from_text(tmp_path, text: str) -> CandidateProfile:
+    path = tmp_path / "resume.txt"
+    path.write_text(text, encoding="utf-8")
+    return create_candidate_profile(ingest_resume(path))
+
+
+def test_inline_key_skills_line_inside_a_project_is_extracted(tmp_path):
+    profile = _profile_from_text(
+        tmp_path,
+        "Asha Patil\n"
+        "PROJECTS\n"
+        "Crop Advisor – A mobile app for farmers\n"
+        "Key Skills: Python Flutter Dart FastAPI Machine Learning\n"
+        "Built a recommendation service for crop selection.\n",
+    )
+
+    assert profile.skills == ["Python", "Flutter", "Dart", "FastAPI", "Machine Learning"]
+
+
+def test_inline_skills_split_on_delimiters_and_merge_with_skills_section(tmp_path):
+    profile = _profile_from_text(
+        tmp_path,
+        "SKILLS\nPython, SQL\n"
+        "PROJECTS\n"
+        "Library Portal\n"
+        "Technologies Used: Java, Spring Boot, MySQL, and Docker.\n"
+        "Tech Stack: React | Node.js; python\n",
+    )
+
+    # The Skills section comes first; repeats are dropped ignoring case.
+    assert profile.skills == ["Python", "SQL", "Java", "Spring Boot", "MySQL", "Docker", "React", "Node.js"]
+
+
+def test_multiline_skills_after_an_empty_label_stop_at_the_description():
+    text = (
+        "Key Skills:\n"
+        "Python Pandas Exploratory Data Analysis (EDA) Power BI\n"
+        "GitHub Predictive Modeling\n"
+        "Built a model that forecasts monthly sales for a retail store.\n"
+        "Docker Kubernetes\n"
+    )
+
+    assert extract_inline_skills(text) == [
+        "Python",
+        "Pandas",
+        "Exploratory Data Analysis (EDA)",
+        "Power BI",
+        "GitHub",
+        "Predictive Modeling",
+    ]
+
+
+def test_list_ending_with_a_comma_continues_on_the_next_line():
+    text = "Technical Skills: Python, SQL,\nDocker, AWS\nEXPERIENCE\nEngineer at Example Co.\n"
+
+    assert extract_inline_skills(text) == ["Python", "SQL", "Docker", "AWS"]
+
+
+def test_next_project_title_after_a_skills_line_is_not_a_skill():
+    text = (
+        "Key Skills: Python Dart\n"
+        "Task Tracker – A web-based project and task manager\n"
+        "Key Skills:\n"
+        "Inventory Planner – a stock forecasting tool\n"
+    )
+
+    assert extract_inline_skills(text) == ["Python", "Dart"]
+
+
+def test_missing_skills_stay_empty(tmp_path):
+    profile = _profile_from_text(
+        tmp_path,
+        "Asha Patil\nEDUCATION\nMCA, Example University\nPROJECTS\n- Crop Advisor\n",
+    )
+
+    assert profile.skills == []
+
+
+def test_unrelated_labels_and_prose_are_not_treated_as_skills():
+    text = (
+        "Email: asha@example.test\n"
+        "Known Languages: English, Hindi, Marathi\n"
+        "Aim: To study the working of a sensor.\n"
+        "Skills: I enjoy working with teams to solve problems.\n"
+        "The project improved my skills in communication.\n"
+    )
+
+    assert extract_inline_skills(text) == []
+
+
+def test_inline_skill_labels_do_not_change_resume_sections(tmp_path):
+    path = tmp_path / "resume.txt"
+    path.write_text(
+        "PROJECTS\nCrop Advisor\nKey Skills: Python Flutter\nBuilt an app.\n",
+        encoding="utf-8",
+    )
+
+    resume = ingest_resume(path)
+
+    # Grounding evidence still comes from the unchanged Projects section.
+    assert resume.sections == {"Projects": "Crop Advisor\nKey Skills: Python Flutter\nBuilt an app."}
+    assert create_candidate_profile(resume).skills == ["Python", "Flutter"]

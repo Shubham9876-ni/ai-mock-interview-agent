@@ -299,6 +299,201 @@ def _items_from_section(text: str, *, split_commas: bool = False) -> list[str]:
     return items
 
 
+# Labels that put a skills list on the same line, e.g. "Key Skills: Python, SQL".
+# These are read only for the profile's skill list; they do not change how the
+# resume is split into sections. "Languages" alone is left out because resumes
+# often use it for spoken languages.
+_INLINE_SKILL_LABELS = {
+    "skills",
+    "key skills",
+    "technical skills",
+    "core skills",
+    "core competencies",
+    "tech stack",
+    "technologies",
+    "technologies used",
+    "tools",
+    "tools and technologies",
+    "tools & technologies",
+    "programming languages",
+}
+_LABEL_LINE = re.compile(
+    r"^\s*(?:[-*•▪◦]\s*)?(?P<label>[A-Za-z][A-Za-z &/]{0,40}?)\s*:\s*(?P<rest>.*)$"
+)
+# Multi-word skills kept together when a list is separated only by spaces.
+_MULTIWORD_SKILLS = {
+    "artificial intelligence",
+    "machine learning",
+    "deep learning",
+    "data science",
+    "data analysis",
+    "data analytics",
+    "data structures",
+    "data visualization",
+    "data cleaning",
+    "data wrangling",
+    "statistical analysis",
+    "jupyter notebook",
+    "jupyter notebooks",
+    "project management",
+    "exploratory data analysis",
+    "predictive modeling",
+    "computer vision",
+    "natural language processing",
+    "large language models",
+    "generative ai",
+    "prompt engineering",
+    "react native",
+    "spring boot",
+    "google cloud",
+    "power bi",
+    "ms excel",
+    "microsoft excel",
+    "rest api",
+    "rest apis",
+    "sql server",
+    "android studio",
+    "visual studio code",
+    "github actions",
+    "version control",
+    "unit testing",
+    "web development",
+    "app development",
+    "mobile development",
+    "object oriented programming",
+    "problem solving",
+}
+# Words that name the list itself rather than a skill ("Project Management Skills").
+_GENERIC_LIST_WORDS = {"skills", "skill", "tools", "technologies"}
+_LIST_DELIMITERS = re.compile(r"\s*[,;|•▪·]\s*")
+# Words that mark a sentence (a project description), not a list of skills.
+_SENTENCE_WORDS = {
+    "is", "are", "was", "were", "a", "an", "the", "to", "of", "for", "with",
+    "which", "that", "this", "designed", "using", "built", "developed", "i", "my",
+}  # fmt: skip
+_TITLE_SEPARATOR = re.compile(r"\s[–—-]\s")
+_MAX_SKILL_CONTINUATION_LINES = 3
+
+
+def _words_of(text: str) -> list[str]:
+    return re.findall(r"[A-Za-z0-9][A-Za-z0-9+#.'/-]*", text)
+
+
+def _looks_like_skill_list(text: str) -> bool:
+    """Whether text reads as a list of skills rather than a sentence or title."""
+    words = _words_of(text)
+    if not words or _TITLE_SEPARATOR.search(text):
+        return False
+    if any(word.casefold() in _SENTENCE_WORDS for word in words):
+        return False
+    # A trailing full stop is fine after a delimited list ("…, and Docker.").
+    return not (text.rstrip().endswith(".") and not _LIST_DELIMITERS.search(text))
+
+
+def _is_skill_continuation(line: str) -> bool:
+    """Whether a line after a skills label continues the list.
+
+    Wrapped skill lines are mostly capitalised names (Python, AWS, GitHub);
+    anything else (a heading, another label, prose, a project title) ends it.
+    """
+    stripped = line.strip()
+    if (
+        not stripped
+        or _canonical_heading(stripped, _SECTION_ALIASES)
+        or _LABEL_LINE.match(stripped)
+        or not _looks_like_skill_list(stripped)
+    ):
+        return False
+    words = [word for word in _words_of(stripped) if word.casefold() not in {"and"}]
+    named = sum(word[0].isupper() or word[0].isdigit() for word in words)
+    return bool(words) and len(words) <= 20 and named / len(words) >= 0.7
+
+
+def _split_space_separated(text: str) -> list[str]:
+    """Split "Python Flutter Machine Learning" into skills, keeping known phrases."""
+    words = text.split()
+    items: list[str] = []
+    index = 0
+    while index < len(words):
+        for size in (4, 3, 2):
+            phrase = words[index : index + size]
+            if len(phrase) == size and " ".join(phrase).casefold() in _MULTIWORD_SKILLS:
+                items.append(" ".join(phrase))
+                index += size
+                break
+        else:
+            word = words[index]
+            if word.startswith("(") and word.endswith(")") and items:
+                # "Analysis (EDA)": an abbreviation belongs to the skill before it.
+                items[-1] = f"{items[-1]} {word}"
+            elif word == "&" and items and index + 1 < len(words):
+                # "Data Cleaning & Wrangling" stays one skill.
+                items[-1] = f"{items[-1]} & {words[index + 1]}"
+                index += 1
+            elif word.casefold() not in {"and", "&"} | _GENERIC_LIST_WORDS:
+                items.append(word)
+            index += 1
+    return items
+
+
+def _split_skill_list(text: str) -> list[str]:
+    """Split one skills list, delimited by commas/semicolons/pipes or by spaces."""
+    if _LIST_DELIMITERS.search(text):
+        parts = _LIST_DELIMITERS.split(text)
+    else:
+        parts = _split_space_separated(text)
+    items = []
+    for part in parts:
+        item = re.sub(r"^(?:and|&)\s+", "", part.strip(), flags=re.IGNORECASE)
+        item = item.rstrip(".").strip()
+        if item and item.casefold() not in _GENERIC_LIST_WORDS:
+            items.append(item)
+    return items
+
+
+def extract_inline_skills(text: str) -> list[str]:
+    """Collect skills written after labels such as "Key Skills:" anywhere in a resume.
+
+    A list may continue on the following lines when the label line is empty
+    after the colon or ends with a delimiter. Every returned item is text from
+    the resume itself; nothing is inferred.
+    """
+    lines = text.splitlines()
+    skills: list[str] = []
+    for index, line in enumerate(lines):
+        match = _LABEL_LINE.match(line)
+        if not match:
+            continue
+        label = re.sub(r"\s+", " ", match.group("label").strip().casefold())
+        if label not in _INLINE_SKILL_LABELS:
+            continue
+        rest = match.group("rest").strip()
+        parts = [rest] if rest and _looks_like_skill_list(rest) else []
+        may_continue = not rest or rest.endswith((",", ";", "|"))
+        if may_continue:
+            for following in lines[index + 1 : index + 1 + _MAX_SKILL_CONTINUATION_LINES]:
+                if not _is_skill_continuation(following):
+                    break
+                parts.append(following.strip())
+                if not following.rstrip().endswith((",", ";", "|")) and rest:
+                    break
+        for part in parts:
+            skills.extend(_split_skill_list(part.strip(" ,;|")))
+    return skills
+
+
+def _unique(items: list[str]) -> list[str]:
+    """Drop repeats (ignoring case), keeping the first spelling and order."""
+    seen: set[str] = set()
+    result = []
+    for item in items:
+        key = item.casefold()
+        if key not in seen:
+            seen.add(key)
+            result.append(item)
+    return result
+
+
 def _candidate_name(personal_info: str | None) -> str | None:
     """Use an unambiguous name-like first contact line, otherwise return missing."""
     if not personal_info:
@@ -324,7 +519,11 @@ def create_candidate_profile(
     sections = resume.sections
     return CandidateProfile(
         candidate_name=_candidate_name(sections.get("Personal Information")),
-        skills=_items_from_section(sections.get("Skills", ""), split_commas=True),
+        # A "Skills" section first, then labelled lines elsewhere ("Key Skills: …").
+        skills=_unique(
+            _items_from_section(sections.get("Skills", ""), split_commas=True)
+            + extract_inline_skills(resume.raw_text)
+        ),
         projects=_items_from_section(sections.get("Projects", "")),
         education=_items_from_section(sections.get("Education", "")),
         experience=_items_from_section(sections.get("Experience / Internships", "")),
