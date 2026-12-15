@@ -1,5 +1,6 @@
 """Tests for evidence-grounded question generation and validation."""
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -15,10 +16,12 @@ from modules.document_ingestion import (
 from modules.question_generation import (
     EvidenceType,
     GroundingError,
+    InsufficientQuestionsError,
     InterviewQuestion,
     InterviewQuestionBatch,
     QuestionCategory,
     generate_interview_questions,
+    parse_question_items,
     validate_generated_questions,
 )
 
@@ -182,27 +185,223 @@ def test_introduction_must_not_claim_resume_experience(source_data):
         validate_generated_questions([intro], resume, jd)
 
 
-def test_question_limit_and_single_introduction_are_enforced(source_data):
+def test_question_limit_keeps_introduction_and_earliest_questions(source_data):
     resume, _, jd = source_data
     questions = grounded_questions()
 
-    with pytest.raises(GroundingError, match="limit"):
-        validate_generated_questions(questions, resume, jd, max_questions=3)
-    with pytest.raises(GroundingError, match="exactly one"):
-        validate_generated_questions(questions[1:], resume, jd)
+    kept = validate_generated_questions(questions, resume, jd, max_questions=3)
+
+    assert [item.question_text for item in kept] == [
+        item.question_text for item in questions[:3]
+    ]
+    assert len(validate_generated_questions(questions, resume, jd, max_questions=1)) == 1
     with pytest.raises(ValueError, match="between 1 and 12"):
         validate_generated_questions(questions, resume, jd, max_questions=13)
 
 
-def test_duplicate_question_text_is_rejected(source_data):
+def test_missing_introduction_is_a_controlled_error(source_data):
+    resume, _, jd = source_data
+
+    with pytest.raises(InsufficientQuestionsError, match="no valid introduction"):
+        validate_generated_questions(grounded_questions()[1:], resume, jd)
+
+
+def test_second_introduction_is_dropped(source_data):
+    resume, _, jd = source_data
+    second_intro = question("intro-again", QuestionCategory.INTRODUCTION, EvidenceType.INTRODUCTION)
+
+    kept = validate_generated_questions([*grounded_questions(), second_intro], resume, jd)
+
+    assert len(kept) == 4
+    assert sum(item.category == QuestionCategory.INTRODUCTION for item in kept) == 1
+
+
+def test_duplicate_question_text_is_dropped_and_first_copy_kept(source_data):
     resume, _, jd = source_data
     questions = grounded_questions()
-    questions[1] = questions[1].model_copy(
-        update={"question_text": questions[0].question_text.upper()}
+    duplicate = questions[1].model_copy(
+        update={
+            "question_id": "model-project-copy",
+            "question_text": "  " + questions[1].question_text.upper() + " ",
+        }
     )
 
-    with pytest.raises(GroundingError, match="unique"):
-        validate_generated_questions(questions, resume, jd)
+    kept = validate_generated_questions([*questions, duplicate], resume, jd)
+
+    assert [item.question_text for item in kept] == [item.question_text for item in questions]
+
+
+def test_duplicate_question_id_is_dropped(source_data):
+    resume, _, jd = source_data
+    questions = grounded_questions()
+    same_id = questions[3].model_copy(update={"question_id": questions[1].question_id})
+
+    kept = validate_generated_questions([*questions[:3], same_id], resume, jd)
+
+    assert len(kept) == 3
+    assert [item.question_id for item in kept] == ["Q01", "Q02", "Q03"]
+
+
+# --- H7: one bad question must not discard the grounded ones -----------------
+
+
+def test_all_valid_questions_are_kept_in_order(source_data):
+    resume, _, jd = source_data
+    questions = grounded_questions()
+
+    kept = validate_generated_questions(questions, resume, jd)
+
+    assert [item.question_text for item in kept] == [item.question_text for item in questions]
+    assert [item.question_id for item in kept] == ["Q01", "Q02", "Q03", "Q04"]
+
+
+def test_one_ungrounded_question_is_dropped_and_valid_ones_kept(source_data, caplog):
+    resume, _, jd = source_data
+    questions = grounded_questions()
+    fabricated = questions[1].model_copy(
+        update={
+            "question_id": "model-fabricated",
+            "question_text": "Tell me about leading a team of 20 engineers.",
+            "supporting_resume_evidence": ["PRIVATE_FABRICATED_EVIDENCE"],
+        }
+    )
+    caplog.set_level("INFO", logger="modules.question_generation")
+
+    kept = validate_generated_questions(
+        [questions[0], fabricated, *questions[1:]], resume, jd
+    )
+
+    assert [item.question_text for item in kept] == [item.question_text for item in questions]
+    # Every retained question still carries evidence that appears verbatim in the sources.
+    for item in kept:
+        for snippet in item.supporting_resume_evidence:
+            assert snippet in resume.raw_text
+        if item.related_jd_requirement:
+            assert item.related_jd_requirement in jd.raw_text
+    assert "unsupported_resume_evidence:1" in caplog.text
+    assert "PRIVATE_FABRICATED_EVIDENCE" not in caplog.text
+
+
+def test_all_invalid_questions_raise_a_controlled_error(source_data):
+    resume, _, jd = source_data
+    bad_intro = question(
+        "bad-intro",
+        QuestionCategory.INTRODUCTION,
+        EvidenceType.INTRODUCTION,
+        evidence=["Python"],
+        sections=["Skills"],
+    )
+    bad_project = question(
+        "bad-project",
+        QuestionCategory.RESUME_BASED,
+        EvidenceType.RESUME,
+        evidence=["Led a team of 20 people."],
+        sections=["Projects"],
+    )
+    bad_jd = question(
+        "bad-jd", QuestionCategory.TECHNICAL, EvidenceType.JD_ONLY, requirement="C++"
+    )
+
+    with pytest.raises(InsufficientQuestionsError) as failure:
+        validate_generated_questions([bad_intro, bad_project, bad_jd], resume, jd)
+
+    assert isinstance(failure.value, GroundingError)
+    assert failure.value.generated_question_count == 3
+    assert failure.value.rejected_question_count == 3
+    assert failure.value.rejection_categories == {
+        "introduction_evidence_contract": 1,
+        "unsupported_resume_evidence": 1,
+        "unsupported_jd_evidence": 1,
+    }
+
+
+def test_insufficient_valid_questions_raise_a_controlled_error(source_data):
+    resume, _, jd = source_data
+    bad_project = question(
+        "bad-project",
+        QuestionCategory.RESUME_BASED,
+        EvidenceType.RESUME,
+        evidence=["Led a team of 20 people."],
+        sections=["Projects"],
+    )
+
+    with pytest.raises(InsufficientQuestionsError, match="1 valid question.*at least 2"):
+        validate_generated_questions([grounded_questions()[0], bad_project], resume, jd)
+    with pytest.raises(InsufficientQuestionsError):
+        validate_generated_questions([grounded_questions()[0]], resume, jd)
+
+
+@pytest.mark.parametrize(
+    "field", ["question_id", "question_text", "generation_reason", "expected_answer_focus"]
+)
+def test_question_with_blank_required_field_is_dropped(source_data, field):
+    resume, _, jd = source_data
+    questions = grounded_questions()
+    blank = questions[2].model_copy(update={field: "   "})
+
+    kept = validate_generated_questions([*questions[:2], blank, questions[3]], resume, jd)
+
+    assert len(kept) == 3
+    assert questions[2].question_text not in [item.question_text for item in kept]
+
+
+def test_malformed_items_are_skipped_but_response_shape_is_still_enforced():
+    valid = grounded_questions()[0].model_dump(mode="json")
+    content = (
+        '{"questions": ['
+        + ",".join(
+            [
+                json.dumps(valid),
+                json.dumps({**valid, "category": "made_up"}),
+                json.dumps({key: value for key, value in valid.items() if key != "question_text"}),
+                json.dumps({**valid, "unexpected": "field"}),
+                '"not an object"',
+            ]
+        )
+        + "]}"
+    )
+
+    questions, malformed = parse_question_items(content)
+
+    assert len(questions) == 1 and malformed == 4
+    for bad_payload in ['["not", "an", "object"]', '{"questions": {}}', '{"questions": [], "x": 1}']:
+        with pytest.raises(ValueError, match="questions list"):
+            parse_question_items(bad_payload)
+    with pytest.raises(ValueError):
+        parse_question_items("not json")
+
+
+def test_generation_keeps_valid_questions_when_one_item_is_malformed(source_data):
+    resume, profile, jd = source_data
+    items = [item.model_dump(mode="json") for item in grounded_questions()]
+    items.insert(2, {**items[1], "difficulty": "impossible"})
+    message = SimpleNamespace(content=json.dumps({"questions": items}), refusal=None)
+    response = SimpleNamespace(choices=[SimpleNamespace(message=message)])
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **kwargs: response))
+    )
+
+    kept = generate_interview_questions(resume, profile, jd, client=client)
+
+    assert [item.question_id for item in kept] == ["Q01", "Q02", "Q03", "Q04"]
+
+
+def test_generation_reports_malformed_items_when_too_few_remain(source_data):
+    resume, profile, jd = source_data
+    intro = grounded_questions()[0].model_dump(mode="json")
+    content = json.dumps({"questions": [intro, {**intro, "category": "made_up"}]})
+    response = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=content, refusal=None))]
+    )
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **kwargs: response))
+    )
+
+    with pytest.raises(InsufficientQuestionsError) as failure:
+        generate_interview_questions(resume, profile, jd, client=client)
+
+    assert failure.value.generated_question_count == 2
+    assert failure.value.rejection_categories == {"malformed_question": 1}
 
 
 @pytest.mark.parametrize(

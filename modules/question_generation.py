@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from enum import StrEnum
@@ -11,7 +12,7 @@ from typing import Literal
 
 from dotenv import load_dotenv
 from groq import BadRequestError, Groq
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from modules.document_ingestion import (
     CandidateProfile,
@@ -21,9 +22,13 @@ from modules.document_ingestion import (
 
 MAX_QUESTION_COUNT = 12
 DEFAULT_QUESTION_COUNT = 10
+# The introduction plus at least one grounded interview question.
+MIN_VALID_QUESTIONS = 2
 DEFAULT_MODEL = "openai/gpt-oss-20b"
 # The Groq SDK appends ``/openai/v1`` to its resource paths.
 GROQ_API_ORIGIN = "https://api.groq.com"
+
+logger = logging.getLogger(__name__)
 
 
 class QuestionCategory(StrEnum):
@@ -89,15 +94,11 @@ class GroundingError(ValueError):
         self.rejection_categories = rejection_categories or {rejection_category: 1}
 
 
-def _question_set_failure(message: str, question_count: int) -> GroundingError:
-    """Create safe diagnostics for a response rejected before per-question checks."""
-    return GroundingError(
-        message,
-        rejection_category="question_set_contract",
-        generated_question_count=question_count,
-        rejected_question_count=max(1, question_count),
-        rejection_categories={"question_set_contract": max(1, question_count)},
-    )
+class InsufficientQuestionsError(GroundingError):
+    """Raised when too few generated questions survive per-question validation."""
+
+    def __init__(self, message: str, **diagnostics) -> None:
+        super().__init__(message, rejection_category="insufficient_valid_questions", **diagnostics)
 
 
 def _normalized(text: str) -> str:
@@ -299,76 +300,148 @@ def _validate_question_grounding(
         )
 
 
+def _validate_question_fields(question: InterviewQuestion) -> None:
+    """Reject a question whose required text fields are blank."""
+    if (
+        not question.question_id.strip()
+        or not question.question_text.strip()
+        or not question.generation_reason.strip()
+        or not question.expected_answer_focus.strip()
+    ):
+        raise GroundingError(
+            "A generated question has an empty ID, text, or explanation",
+            rejection_category="malformed_question",
+        )
+
+
+def minimum_valid_questions(max_questions: int) -> int:
+    """Smallest usable set: the introduction plus at least one grounded question.
+
+    Sparse resumes and JDs can honestly support only a few questions, so the
+    floor is small. It never exceeds the number of questions requested.
+    """
+    return min(MIN_VALID_QUESTIONS, max_questions)
+
+
 def validate_generated_questions(
     questions: list[InterviewQuestion],
     resume: ResumeIngestion,
     jd: JobDescription,
     *,
     max_questions: int = DEFAULT_QUESTION_COUNT,
+    malformed_question_count: int = 0,
 ) -> list[InterviewQuestion]:
-    """Validate output size, introduction count, unique IDs, and grounding."""
+    """Check each question on its own and keep only the grounded ones.
+
+    A question is dropped (never repaired or replaced) when it is empty,
+    repeats an earlier kept question, is a second introduction, fails the
+    exact-evidence grounding checks, or exceeds ``max_questions``. If too few
+    questions survive, ``InsufficientQuestionsError`` is raised instead of
+    returning a thin or unsupported set.
+
+    Args:
+        questions: Questions parsed from the model output.
+        resume: Resume the questions must be grounded in.
+        jd: Parsed job description the questions may cite.
+        max_questions: Upper limit on the returned questions.
+        malformed_question_count: Items the caller already discarded because
+            they did not match the question schema; counted in diagnostics.
+    """
     if not 1 <= max_questions <= MAX_QUESTION_COUNT:
         raise ValueError(f"max_questions must be between 1 and {MAX_QUESTION_COUNT}")
-    if len(questions) > max_questions:
-        raise _question_set_failure(
-            "The generated question set exceeds the requested question limit", len(questions)
-        )
-    if sum(q.category == QuestionCategory.INTRODUCTION for q in questions) != 1:
-        raise _question_set_failure(
-            "The generated question set must contain exactly one introduction question",
-            len(questions),
-        )
-    if any(
-        not question.question_text.strip()
-        or not question.generation_reason.strip()
-        or not question.expected_answer_focus.strip()
-        for question in questions
-    ):
-        raise _question_set_failure(
-            "Questions and their explanations must not be empty", len(questions)
-        )
 
-    normalized_ids = [question.question_id.strip() for question in questions]
-    if any(not question_id for question_id in normalized_ids) or len(set(normalized_ids)) != len(
-        normalized_ids
-    ):
-        raise _question_set_failure("Question IDs must be present and unique", len(questions))
-
-    normalized_texts = [_normalized(question.question_text) for question in questions]
-    if len(set(normalized_texts)) != len(normalized_texts):
-        raise _question_set_failure("Question text must be unique", len(questions))
-
-    validated_questions = [
-        _resolve_resume_section_labels(question, resume) for question in questions
-    ]
+    generated_count = len(questions) + malformed_question_count
     rejection_counts: dict[str, int] = {}
+    if malformed_question_count:
+        rejection_counts["malformed_question"] = malformed_question_count
     first_rejection: GroundingError | None = None
-    for question in validated_questions:
-        try:
-            _validate_question_grounding(question, resume, jd)
-        except GroundingError as exc:
-            if first_rejection is None:
-                first_rejection = exc
-            rejection_counts[exc.rejection_category] = (
-                rejection_counts.get(exc.rejection_category, 0) + 1
-            )
-    if rejection_counts:
-        message = (
-            str(first_rejection)
-            if sum(rejection_counts.values()) == 1 and first_rejection is not None
-            else "One or more generated questions failed evidence validation"
+
+    def reject(error: GroundingError) -> None:
+        nonlocal first_rejection
+        first_rejection = first_rejection or error
+        rejection_counts[error.rejection_category] = (
+            rejection_counts.get(error.rejection_category, 0) + 1
         )
-        raise GroundingError(
-            message,
-            generated_question_count=len(questions),
-            rejected_question_count=sum(rejection_counts.values()),
-            rejection_categories=rejection_counts,
+
+    valid: list[InterviewQuestion] = []
+    has_introduction = False
+    seen_ids: set[str] = set()
+    seen_texts: set[str] = set()
+    for original in questions:
+        question = _resolve_resume_section_labels(original, resume)
+        is_introduction = question.category == QuestionCategory.INTRODUCTION
+        try:
+            _validate_question_fields(question)
+            _validate_question_grounding(question, resume, jd)
+            if _normalized(question.question_text) in seen_texts:
+                raise GroundingError(
+                    f"Question {question.question_id} repeats an earlier question",
+                    rejection_category="duplicate_question",
+                )
+            if question.question_id.strip() in seen_ids:
+                raise GroundingError(
+                    f"Question {question.question_id} reuses an earlier question ID",
+                    rejection_category="duplicate_question_id",
+                )
+            if is_introduction and has_introduction:
+                raise GroundingError(
+                    f"Question {question.question_id} is a second introduction question",
+                    rejection_category="duplicate_introduction",
+                )
+        except GroundingError as exc:
+            reject(exc)
+            continue
+
+        seen_ids.add(question.question_id.strip())
+        seen_texts.add(_normalized(question.question_text))
+        has_introduction = has_introduction or is_introduction
+        valid.append(question)
+
+    # Keep the introduction plus the earliest other questions that fit the limit.
+    other_slots = max_questions - 1 if has_introduction else max_questions
+    kept: list[InterviewQuestion] = []
+    for question in valid:
+        if question.category != QuestionCategory.INTRODUCTION:
+            if other_slots == 0:
+                reject(
+                    GroundingError(
+                        "The generated question set exceeds the requested question limit",
+                        rejection_category="over_question_limit",
+                    )
+                )
+                continue
+            other_slots -= 1
+        kept.append(question)
+
+    rejected_count = sum(rejection_counts.values())
+    required = minimum_valid_questions(max_questions)
+    if not has_introduction or len(kept) < required:
+        reason = (
+            "no valid introduction question"
+            if not has_introduction
+            else f"{len(kept)} valid question(s), at least {required} needed"
+        )
+        detail = f": {first_rejection}" if rejected_count == 1 and first_rejection else ""
+        raise InsufficientQuestionsError(
+            f"Too few generated questions passed validation ({reason}){detail}",
+            generated_question_count=generated_count,
+            rejected_question_count=rejected_count,
+            rejection_categories=rejection_counts or {"insufficient_valid_questions": 1},
+        )
+
+    if rejected_count:
+        logger.info(
+            "Dropped %d of %d generated questions; kept %d; rejection_categories=%s",
+            rejected_count,
+            generated_count,
+            len(kept),
+            ",".join(f"{name}:{count}" for name, count in sorted(rejection_counts.items())),
         )
 
     # Stable, predictable IDs are assigned locally rather than trusting model output.
     return [
         question.model_copy(update={"question_id": f"Q{index:02d}"})
-        for index, question in enumerate(validated_questions, 1)
+        for index, question in enumerate(kept, 1)
     ]
 
 
@@ -467,7 +540,8 @@ def generate_interview_questions(
 
     Raises:
         ValueError: If inputs or Groq configuration are missing or invalid.
-        GroundingError: If output is not fully traceable to provided evidence.
+        InsufficientQuestionsError: If too few questions pass validation.
+            Unsupported questions are dropped, never repaired or replaced.
     """
     if not isinstance(resume, ResumeIngestion):
         raise ValueError("A parsed resume is required")
@@ -523,10 +597,37 @@ def generate_interview_questions(
         raise ValueError("Groq refused to generate interview questions")
     if not message.content:
         raise ValueError("Groq returned no structured interview question content")
-    batch = InterviewQuestionBatch.model_validate_json(message.content)
+    questions, malformed_count = parse_question_items(message.content)
     return validate_generated_questions(
-        batch.questions,
+        questions,
         resume,
         job_description,
         max_questions=max_questions,
+        malformed_question_count=malformed_count,
     )
+
+
+def parse_question_items(content: str) -> tuple[list[InterviewQuestion], int]:
+    """Parse the model's JSON and validate each question item separately.
+
+    The response as a whole must still be a JSON object with only a
+    ``questions`` list; otherwise ``ValueError`` is raised, as before. Inside
+    that list, an item that does not match the question schema is skipped and
+    counted, so one malformed item no longer discards the valid ones.
+    """
+    payload = json.loads(content)
+    if (
+        not isinstance(payload, dict)
+        or set(payload) != {"questions"}
+        or not isinstance(payload["questions"], list)
+    ):
+        raise ValueError("Groq returned a response without a questions list")
+
+    questions: list[InterviewQuestion] = []
+    malformed = 0
+    for item in payload["questions"]:
+        try:
+            questions.append(InterviewQuestion.model_validate(item))
+        except ValidationError:
+            malformed += 1
+    return questions, malformed
