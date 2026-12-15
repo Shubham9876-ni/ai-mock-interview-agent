@@ -78,21 +78,49 @@ _ROLE_TITLE_TERMS = (
     "administrator|designer|manager|researcher|technician|intern|director|coordinator|"
     "product owner|product manager|data scientist|software engineer"
 )
+_ROLE_LEVEL = r"(?:[ \t]+(?:I|II|III|IV|Junior|Senior|Lead|Principal))?"
+# One word of a title: letters, digits and + # / & -, with dots only inside a
+# word (".NET", "Node.js"), so a sentence-ending full stop ends the title.
+_TITLE_WORD = r"\.?[A-Za-z0-9+#/&-]+(?:\.[A-Za-z0-9+#/&-]+)*"
+_CAPITALISED_WORD = r"\.?[A-Z0-9][A-Za-z0-9+#/&-]*(?:\.[A-Za-z0-9+#/&-]+)*"
+_PARENTHETICAL = r"(?:[ \t]*\([A-Za-z0-9+#/&. -]+\))?"
 _ROLE_TITLE_LINE = re.compile(
-    rf"^(?:[A-Za-z0-9+#/&.-]+\s+){{0,6}}(?:{_ROLE_TITLE_TERMS})(?:\s+(?:I|II|III|IV|Junior|Senior|Lead|Principal))?$",
+    rf"^(?:{_TITLE_WORD}{_PARENTHETICAL}[ \t]+){{0,6}}(?:{_ROLE_TITLE_TERMS}){_ROLE_LEVEL}$",
     re.IGNORECASE,
 )
 _ROLE_IN_SENTENCE = re.compile(
-    rf"\b(?:seeking|hiring|recruiting|need|looking for)\s+(?:an?\s+)?"
-    rf"((?:[A-Za-z0-9+#/&.-]+(?:\s*\([A-Za-z0-9+#/&.-]+\))?\s+){{0,5}}(?:{_ROLE_TITLE_TERMS})"
-    rf"(?:\s+(?:I|II|III|IV|Junior|Senior|Lead|Principal))?)\b",
+    rf"\b(?:seeking|hiring|recruiting|need|looking[ \t]+for|"
+    rf"as[ \t]+(?:an?|the|our(?:[ \t]+new)?))[ \t]+(?:an?[ \t]+)?"
+    rf"((?:{_TITLE_WORD}{_PARENTHETICAL}[ \t]+){{0,5}}(?:{_ROLE_TITLE_TERMS}){_ROLE_LEVEL})\b",
     re.IGNORECASE,
 )
+# A title-cased phrase on one line ending in a role noun, e.g.
+# "Machine Learning (ML) Engineer will ...". Every word before the role noun
+# must be capitalised, so ordinary prose before the title is not captured.
 _ROLE_TITLE_IN_TEXT = re.compile(
-    rf"\b([A-Z][A-Za-z0-9+#/&.-]*(?:\s*\([A-Za-z0-9+#/&.-]+\))?\s+"
-    rf"(?:[A-Za-z][A-Za-z0-9+#/&.-]*(?:\s*\([A-Za-z0-9+#/&.-]+\))?\s+){{0,3}}"
-    rf"(?i:{_ROLE_TITLE_TERMS})(?:\s+(?:I|II|III|IV|Junior|Senior|Lead|Principal))?)\b"
+    rf"(?<![\w.])((?:{_CAPITALISED_WORD}{_PARENTHETICAL}[ \t]+){{1,4}}"
+    rf"(?i:{_ROLE_TITLE_TERMS}){_ROLE_LEVEL})\b"
 )
+# Words that introduce a title rather than belong to it.
+_TITLE_LEAD_IN = re.compile(
+    r"^(?:(?:about[ \t]+(?:us|the[ \t]+(?:role|company|team))|job[ \t]+description|jd|"
+    r"join[ \t]+(?:us|our[ \t]+team)[ \t]+as|as|we(?:'re|[ \t]+are)[ \t]+hiring)[ \t:,-]+)?"
+    r"(?:(?:an?|the|our(?:[ \t]+new)?|experienced|talented|skilled|passionate|motivated|driven|"
+    r"dedicated|enthusiastic|exceptional|highly)[ \t]+)*",
+    re.IGNORECASE,
+)
+# Text that follows a title on the same line but is not part of it.
+_TITLE_TRAILER = re.compile(
+    r"[ \t]*(?:\||(?<=[a-z]{3})\.(?=\s|$)|[ \t]about[ \t]|"
+    r"[ \t](?:location|company|department|salary|experience|type)[ \t]*:).*$",
+    re.IGNORECASE | re.DOTALL,
+)
+_WORK_MODE_NOTE = re.compile(
+    r"[ \t]*\((?:[ \t,/]*(?:remote|hybrid|on-?site|full-?time|part-?time|contract|"
+    r"permanent|temporary))+[ \t]*\)",
+    re.IGNORECASE,
+)
+_POSSESSIVE_BEFORE = re.compile(r"\b(?:our|your|their|my|his|her)[ \t]+$", re.IGNORECASE)
 _RESPONSIBILITY_START = re.compile(
     r"^(?:(?:you(?:\s+will|'ll)?|responsible\s+for)\s+)?"
     r"(?:build|design|develop|lead|manage|analy[sz]e|create|maintain|implement|"
@@ -539,23 +567,51 @@ def _jd_heading(line: str) -> str | None:
     return _canonical_heading(line, {"job title": "job_title"})
 
 
+def _clean_title(candidate: str) -> str | None:
+    """Trim lead-in words and trailing non-title text from a title candidate.
+
+    Only removes text; the result is always a verbatim slice of the JD.
+    """
+    title = _TITLE_TRAILER.sub("", candidate.strip())
+    title = _WORK_MODE_NOTE.sub("", title)
+    title = _TITLE_LEAD_IN.sub("", title, count=1)
+    # Keep a leading dot (".NET Developer"); drop stray punctuation elsewhere.
+    return title.strip(" \t").lstrip(",:;-").rstrip(" \t.,:;-") or None
+
+
 def _infer_explicit_role(text: str) -> str | None:
     """Extract a role only from a role cue or an unambiguous title-like phrase."""
     for match in _ROLE_IN_SENTENCE.finditer(text):
-        return match.group(1).strip(" .,:;-") or None
+        title = _clean_title(match.group(1))
+        if title:
+            return title
 
     opening_lines = [line.strip() for line in text.splitlines() if line.strip()][:3]
     for line in opening_lines:
-        candidate = re.sub(r"^(?:role|position|title)\s*[-:]\s*", "", line, flags=re.IGNORECASE)
+        candidate = re.sub(
+            r"^(?:(?:job\s+)?title|role|position|job\s+description|jd)\s*[-:]\s*",
+            "",
+            line,
+            flags=re.IGNORECASE,
+        )
+        candidate = _WORK_MODE_NOTE.sub("", candidate).strip()
         if _ROLE_TITLE_LINE.fullmatch(candidate):
-            return candidate.strip()
+            title = _clean_title(candidate)
+            if title:
+                return title
 
     # Some JDs embed a title in prose without a role heading or hiring cue,
     # for example "Machine Learning (ML) Engineer will ...". Only accept a
-    # title-cased phrase containing a recognized role noun in this fallback.
-    title_matches = list(_ROLE_TITLE_IN_TEXT.finditer(text))
-    if title_matches:
-        return re.sub(r"^(?:A|An|The)\s+", "", title_matches[0].group(1).strip(), flags=re.IGNORECASE)
+    # title-cased phrase containing a recognized role noun in this fallback,
+    # and skip one that names someone else's role ("Our Engineering Manager").
+    for match in _ROLE_TITLE_IN_TEXT.finditer(text):
+        title = _clean_title(match.group(1))
+        if not title:
+            continue
+        title_start = match.start(1) + match.group(1).find(title)
+        if _POSSESSIVE_BEFORE.search(text[:title_start]):
+            continue
+        return title
     return None
 
 
@@ -620,7 +676,8 @@ def parse_job_description(text: str) -> JobDescription:
             split_commas=name in {"required_skills", "preferred_skills"},
         )
 
-    title = "\n".join(values["job_title"]).strip() or _infer_explicit_role(raw_text)
+    labelled_title = _clean_title("\n".join(values["job_title"]))
+    title = labelled_title or _infer_explicit_role(raw_text)
     return JobDescription(
         raw_text=raw_text,
         job_title=title,

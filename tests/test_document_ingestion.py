@@ -383,3 +383,93 @@ def test_inline_skill_labels_do_not_change_resume_sections(tmp_path):
     # Grounding evidence still comes from the unchanged Projects section.
     assert resume.sections == {"Projects": "Crop Advisor\nKey Skills: Python Flutter\nBuilt an app."}
     assert create_candidate_profile(resume).skills == ["Python", "Flutter"]
+
+
+# --- M1: job title extraction -------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("Job Title: Senior Data Engineer About Us Acme builds tools", "Senior Data Engineer"),
+        ("Title: Data Engineer. About us: we are Acme.", "Data Engineer"),
+        ("Role: Data Scientist | About the company: Acme", "Data Scientist"),
+        ("Role: Data Engineer | Location: Pune", "Data Engineer"),
+        ("Position: QA Engineer (Remote)", "QA Engineer"),
+        ("Role - Data Analyst", "Data Analyst"),
+        ("Job Title: Machine Learning (ML) Engineer\nAbout us\nWe are great.", "Machine Learning (ML) Engineer"),
+        ("Job Title: Senior Backend Engineer (Python)", "Senior Backend Engineer (Python)"),
+        ("Title: Sr. Data Engineer", "Sr. Data Engineer"),
+        ("Title: .NET Developer", ".NET Developer"),
+        ("Job Title: New Grad Software Engineer", "New Grad Software Engineer"),
+        ("Job Title: A/B Testing Analyst", "A/B Testing Analyst"),
+    ],
+)
+def test_labelled_title_drops_trailing_text_but_keeps_the_title(text, expected):
+    assert parse_job_description(text).job_title == expected
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("As a Backend Engineer, you will build APIs in Python.", "Backend Engineer"),
+        ("As a backend developer you will maintain services.", "backend developer"),
+        ("As our new Product Manager, you will own the roadmap.", "Product Manager"),
+        ("In this role as a Data Analyst you will report insights.", "Data Analyst"),
+        ("We are seeking an experienced data engineer to join us.", "data engineer"),
+        ("We are seeking an Experienced Data Engineer (Remote).", "Data Engineer"),
+        ("Exciting opportunity for a Data Scientist at Acme.", "Data Scientist"),
+        ("About Us: We are Acme. Senior Data Engineer to own pipelines.", "Senior Data Engineer"),
+        ("About Us Acme builds tools. Data Engineer wanted.", "Data Engineer"),
+        ("About Us\nWe build tools.\nData Analyst\nResponsibilities\n- Build dashboards", "Data Analyst"),
+        ("About the Role: Senior Product Manager", "Senior Product Manager"),
+        ("Join us as a Machine Learning (ML) Engineer to build models.", "Machine Learning (ML) Engineer"),
+        ("We are looking for a Full Stack Developer (React/Node) to join our team.", "Full Stack Developer"),
+    ],
+)
+def test_title_in_prose_excludes_lead_ins_and_company_text(text, expected):
+    assert parse_job_description(text).job_title == expected
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("Frontend Developer", "Frontend Developer"),
+        ("Machine Learning (ML) Engineer", "Machine Learning (ML) Engineer"),
+        ("Senior Data Engineer - Acme Corp", "Senior Data Engineer"),
+        ("Junior Python Developer (Full-time, Remote)", "Junior Python Developer"),
+        ("We are hiring a Python Developer.", "Python Developer"),
+        ("We're hiring: Backend Developer", "Backend Developer"),
+        ("JD - Java Developer", "Java Developer"),
+        ("Job Description: Python Developer", "Python Developer"),
+        ("Hiring a Senior Software Engineer II to lead the team.", "Senior Software Engineer II"),
+        ("Senior C# Developer", "Senior C# Developer"),
+        ("Node.js Developer", "Node.js Developer"),
+    ],
+)
+def test_short_and_one_line_job_descriptions(text, expected):
+    assert parse_job_description(text).job_title == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "We value curiosity and teamwork.",
+        "We are recruiting talented engineers.",
+        "Our Engineering Manager will mentor you.",
+        "About Us: Acme is a Product Company that hires great people.",
+        "Job Title: ",
+    ],
+)
+def test_no_title_is_invented_without_evidence(text):
+    assert parse_job_description(text).job_title is None
+
+
+def test_extracted_title_is_a_verbatim_slice_of_the_job_description():
+    text = "About Us\nAcme builds tools.\nAs a Machine Learning (ML) Engineer, you will ship models."
+
+    jd = parse_job_description(text)
+
+    assert jd.job_title == "Machine Learning (ML) Engineer"
+    assert jd.job_title in text
+    assert jd.raw_text == text
