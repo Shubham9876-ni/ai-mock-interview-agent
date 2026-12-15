@@ -184,3 +184,23 @@ def test_interview_lifecycle_pagination_questions_and_delete(auth_api):
     deleted = client.delete(f"/api/interviews/{interview_id}")
     assert deleted.status_code == 204
     assert client.get(f"/api/interviews/{interview_id}").status_code == 404
+
+
+def test_resume_upload_in_tests_goes_to_a_temporary_folder(auth_api, isolated_uploads_directory) -> None:
+    from backend.app.services import document_service
+
+    real_uploads = document_service.PROJECT_ROOT / "uploads"
+    client, _engine, _settings = auth_api
+    real_before = sorted(path.name for path in real_uploads.glob("*"))
+    _register(client, "uploader@example.test")
+    token = _login(client, "uploader@example.test").json()["access_token"]
+    client.headers.update({"Authorization": f"Bearer {token}"})
+
+    uploaded = client.post(
+        "/api/documents/upload", files={"file": ("resume.txt", b"Resume", "text/plain")}
+    )
+
+    assert uploaded.status_code == 201
+    assert document_service.UPLOADS_DIRECTORY == isolated_uploads_directory
+    assert [path.suffix for path in isolated_uploads_directory.iterdir()] == [".txt"]
+    assert sorted(path.name for path in real_uploads.glob("*")) == real_before
