@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AudioLines, Check, LoaderCircle, Mic, MicOff, PhoneOff, Radio, ShieldAlert } from "lucide-react";
 import { PipecatClient } from "@pipecat-ai/client-js";
 import { PipecatClientAudio, PipecatClientProvider } from "@pipecat-ai/client-react";
@@ -11,6 +11,7 @@ import { Alert, Button, LoadingState } from "../components/common/ui";
 import type { Interview, LiveInterviewState, LiveInterviewStage } from "../types/api";
 import { getErrorMessage } from "../utils/errors";
 import { mapTransportState, type VoiceUiStatus } from "../utils/voiceStatus";
+import { isInterviewClosed, shouldFinishLiveSession } from "../utils/liveCompletion";
 import WebcamMonitoringPanel, { type WebcamMonitoringPanelHandle } from "../components/interview/WebcamMonitoringPanel";
 
 const API_ORIGIN = (import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000").replace(/\/$/, "");
@@ -47,8 +48,35 @@ export default function LiveInterviewPlaceholder() {
   const [botSpeaking, setBotSpeaking] = useState(false);
   const [botInterrupted, setBotInterrupted] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
+  const [closedByInterviewer, setClosedByInterviewer] = useState(false);
   const clientRef = useRef<PipecatClient | null>(null);
   const webcamPanelRef = useRef<WebcamMonitoringPanelHandle | null>(null);
+  // Read by the polling timer, which must not use a stale session id.
+  const sessionIdRef = useRef("");
+  // Set once the page starts shutting the interview down, so it happens once.
+  const finishingRef = useRef(false);
+
+  // The backend completes the interview by itself after the closing remarks.
+  // Turn off the microphone, webcam and voice connection to match.
+  const finishAfterServerClosed = useCallback(async () => {
+    if (finishingRef.current) return;
+    finishingRef.current = true;
+    const pcClient = clientRef.current;
+    clientRef.current = null;
+    try { pcClient?.enableMic(false); } catch { /* Already disconnected. */ }
+    await webcamPanelRef.current?.stop();
+    // Disconnecting stops the microphone tracks sent to the interviewer.
+    try { await pcClient?.disconnect(); } catch { /* Transport already closed. */ }
+    if (sessionIdRef.current) {
+      // Releases the server's voice resources; the interview is already completed.
+      try { await endVoiceSession(sessionIdRef.current, "completed"); } catch { /* Already released. */ }
+    }
+    setClient(null);
+    setMicEnabled(false);
+    setBotSpeaking(false);
+    setClosedByInterviewer(true);
+    setStatus("ended");
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -58,6 +86,10 @@ export default function LiveInterviewPlaceholder() {
         setInterview(item);
         setQuestionCount(questionList.questions.length);
         setLiveState(state);
+        if (isInterviewClosed(state.status)) {
+          finishingRef.current = true;
+          setStatus("ended");
+        }
       })
       .catch((reason: unknown) => { if (active) setError(getErrorMessage(reason)); })
       .finally(() => { if (active) setLoading(false); });
@@ -75,10 +107,15 @@ export default function LiveInterviewPlaceholder() {
   useEffect(() => {
     if (!interviewId || status === "ended") return;
     const poll = window.setInterval(() => {
-      getLiveInterviewState(interviewId).then(setLiveState).catch(() => undefined);
+      getLiveInterviewState(interviewId)
+        .then((state) => {
+          setLiveState(state);
+          if (shouldFinishLiveSession(state.status, status)) void finishAfterServerClosed();
+        })
+        .catch(() => undefined);
     }, 2500);
     return () => window.clearInterval(poll);
-  }, [interviewId, status]);
+  }, [interviewId, status, finishAfterServerClosed]);
 
   const start = async () => {
     setError("");
@@ -96,6 +133,7 @@ export default function LiveInterviewPlaceholder() {
       setLiveState(activeState);
       const voiceSession = await startVoiceSession(interviewId);
       createdSessionId = voiceSession.session_id;
+      sessionIdRef.current = createdSessionId;
       setSessionId(createdSessionId);
       const token = sessionStorage.getItem(TOKEN_STORAGE_KEY);
       if (!token) throw new Error("Your login session expired. Sign in again to start voice practice.");
@@ -155,6 +193,7 @@ export default function LiveInterviewPlaceholder() {
       await clientRef.current?.disconnect();
       clientRef.current = null;
       setClient(null);
+      sessionIdRef.current = "";
       setSessionId("");
     } finally {
       setStarting(false);
@@ -170,6 +209,7 @@ export default function LiveInterviewPlaceholder() {
   };
 
   const end = async () => {
+    finishingRef.current = true;
     setEnding(true);
     setError("");
     try {
@@ -183,6 +223,7 @@ export default function LiveInterviewPlaceholder() {
       setStatus("ended");
       setMicEnabled(false);
     } catch (reason) {
+      finishingRef.current = false;
       setError(getErrorMessage(reason, "The interview could not be ended cleanly."));
     } finally {
       setEnding(false);
@@ -236,9 +277,10 @@ export default function LiveInterviewPlaceholder() {
         </div>
         {lastCandidateTranscript && <p className="rounded-xl bg-slate-50 px-4 py-3 text-sm text-slate-700" aria-live="polite"><span className="font-semibold">Last answer heard:</span> {lastCandidateTranscript}</p>}
         {botInterrupted && <Alert tone="info">The interviewer was interrupted. Continue speaking or wait for the next response.</Alert>}
+        {closedByInterviewer && <Alert tone="info">The interviewer has completed this interview. Your microphone and camera are now off.</Alert>}
         {status === "disconnected" && <Alert tone="info">The voice connection ended, but the interview remains in progress. Reconnect to continue, or end the interview explicitly.</Alert>}
         <div className="flex flex-wrap justify-center gap-3">
-          {status !== "connected" && <Button onClick={start} busy={starting} disabled={questionCount === 0 || ending || status === "connecting"}>
+          {status !== "connected" && status !== "ended" && <Button onClick={start} busy={starting} disabled={questionCount === 0 || ending || status === "connecting"}>
             {status === "disconnected" || status === "failed" ? "Reconnect" : "Start interview"}
           </Button>}
           {status === "connected" && <Button variant="secondary" onClick={toggleMic} disabled={ending}>

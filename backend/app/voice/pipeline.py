@@ -176,12 +176,15 @@ async def start_interview_pipeline(
         llm_context,
         user_params=LLMUserAggregatorParams(vad_analyzer=vad_analyzer),
     )
+    turn_processor = LiveInterviewTurnProcessor(
+        interview_id=context.interview_id, settings=settings
+    )
     pipeline = Pipeline(
         [
             transport.input(),
             stt,
             user_aggregator,
-            LiveInterviewTurnProcessor(interview_id=context.interview_id, settings=settings),
+            turn_processor,
             VoiceTimingProcessor(voice_timing, "request"),
             llm,
             VoiceTimingProcessor(voice_timing, "llm"),
@@ -226,6 +229,8 @@ async def start_interview_pipeline(
 
     @assistant_aggregator.event_handler("on_assistant_turn_stopped")
     async def on_assistant_turn_stopped(_aggregator, message) -> None:
+        # Tells the turn processor whether its last reply was actually heard.
+        turn_processor.assistant_turn_finished(message.content or "", message.interrupted)
         if message.interrupted:
             return
         await asyncio.to_thread(complete_voice_interview, context.interview_id)

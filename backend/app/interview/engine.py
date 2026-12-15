@@ -72,8 +72,12 @@ class LiveInterviewState:
     completed_at: datetime | None
 
 
-def _owned_interview(session: Session, interview_id: UUID, user_id: UUID) -> InterviewSession:
-    interview = session.get(InterviewSession, interview_id)
+def _owned_interview(
+    session: Session, interview_id: UUID, user_id: UUID, *, lock: bool = False
+) -> InterviewSession:
+    # ``lock`` takes a row lock (PostgreSQL) so two turns for the same interview
+    # cannot interleave their reads and writes. SQLite ignores it.
+    interview = session.get(InterviewSession, interview_id, with_for_update=lock)
     if interview is None or interview.user_id != user_id:
         raise LiveInterviewNotFound("Interview was not found")
     return interview
@@ -99,7 +103,7 @@ def _state(session: Session, interview: InterviewSession) -> LiveInterviewState:
     if current is not None and current.interview_id != interview.id:
         current = None
     stage_prompt = {
-        "candidate_questions": "What questions do you have for me about the role or interview?",
+        "candidate_questions": CANDIDATE_QUESTIONS_PROMPT,
         "closing": "Thank you for your time. That concludes the mock interview.",
     }
     current_question = (
@@ -160,9 +164,43 @@ def next_question(session: Session, *, interview_id: UUID, user_id: UUID) -> Liv
     return _state(session, interview)
 
 
-def _fingerprint(interview_id: UUID, question_id: UUID, transcript: str) -> str:
+CANDIDATE_QUESTIONS_PROMPT = "What questions do you have for me about the role or interview?"
+CANDIDATE_QUESTION_INSTRUCTION = (
+    "The candidate has just replied to your invitation to ask questions. If they asked about "
+    "the role, the team, or this interview, answer briefly and honestly using only the job "
+    "description; if the job description does not say, tell them you do not have that detail. "
+    "If they have no questions, simply acknowledge that. Then thank the candidate and say the "
+    "mock interview is complete. Do not ask any further interview questions."
+)
+CLOSING_REPLY_INSTRUCTION = (
+    "The interview is closing. Respond briefly and politely to what the candidate just said, "
+    "using only the job description for any facts, then thank them and say the mock interview "
+    "is complete. Do not ask any further interview questions."
+)
+
+
+@dataclass(frozen=True)
+class TurnOutcome:
+    """What one processed candidate turn changed, for the voice layer."""
+
+    state: LiveInterviewState
+    instruction: str | None
+    answer_id: UUID | None
+    # The question or follow-up the bot is now told to ask, if any.
+    prompt: str | None = None
+    duplicate: bool = False
+
+
+def _fingerprint(interview_id: UUID, turn_key: str, transcript: str) -> str:
+    """Identify one candidate turn event so a replay of that event is stored once.
+
+    ``turn_key`` identifies the event (the voice layer passes a per-session turn
+    id). Without one, the answer slot (question plus follow-up position) is used:
+    every saved answer moves the slot on, so the same words spoken again on a
+    later turn get a different fingerprint and are kept.
+    """
     normalized = re.sub(r"\s+", " ", transcript).strip().casefold()
-    return hashlib.sha256(f"{interview_id}:{question_id}:{normalized}".encode()).hexdigest()
+    return hashlib.sha256(f"{interview_id}:{turn_key}:{normalized}".encode()).hexdigest()
 
 
 def _followup_decision(
@@ -218,12 +256,36 @@ def process_candidate_turn(
     transcript: str,
     settings: Settings,
     followup_decider: Any = _followup_decision,
+    turn_id: str | None = None,
 ) -> tuple[LiveInterviewState, str | None]:
     """Persist one final transcript, then choose a follow-up or the next saved question."""
+    outcome = handle_candidate_turn(
+        session,
+        interview_id=interview_id,
+        user_id=user_id,
+        transcript=transcript,
+        settings=settings,
+        followup_decider=followup_decider,
+        turn_id=turn_id,
+    )
+    return outcome.state, outcome.instruction
+
+
+def handle_candidate_turn(
+    session: Session,
+    *,
+    interview_id: UUID,
+    user_id: UUID,
+    transcript: str,
+    settings: Settings,
+    followup_decider: Any = _followup_decision,
+    turn_id: str | None = None,
+) -> TurnOutcome:
+    """Like :func:`process_candidate_turn`, also reporting the saved answer's id."""
     text = transcript.strip()
     if not text:
         raise ValueError("Candidate transcript is empty")
-    interview = _owned_interview(session, interview_id, user_id)
+    interview = _owned_interview(session, interview_id, user_id, lock=True)
     if interview.interview_status != "in_progress":
         raise LiveInterviewClosed("This interview is not accepting answers")
 
@@ -234,18 +296,27 @@ def process_candidate_turn(
     )
     if current is None or current.interview_id != interview.id:
         # Candidate-question and closing stages are conversational transitions,
-        # not candidate answers to a fabricated saved question.
+        # not candidate answers to a fabricated saved question. The bot must
+        # still reply to what was said (for example, answer the candidate's
+        # question) before it closes.
+        instruction = (
+            CANDIDATE_QUESTION_INSTRUCTION
+            if interview.interview_stage == "candidate_questions"
+            else CLOSING_REPLY_INSTRUCTION
+        )
         interview.interview_stage = "closing"
         interview.updated_at = datetime.now(UTC)
         session.commit()
-        return _state(session, interview), "closing"
+        return TurnOutcome(_state(session, interview), instruction, None)
 
-    fingerprint = _fingerprint(interview.id, current.id, text)
+    turn_key = turn_id or f"{current.id}:{interview.current_followup_count}"
+    fingerprint = _fingerprint(interview.id, turn_key, text)
     duplicate = session.scalar(
         select(InterviewAnswer).where(InterviewAnswer.turn_fingerprint == fingerprint)
     )
     if duplicate is not None:
-        return _state(session, interview), None
+        session.rollback()
+        return TurnOutcome(_state(session, interview), None, duplicate.id, duplicate=True)
 
     stage = interview.interview_stage
     answer = InterviewAnswer(
@@ -266,7 +337,12 @@ def process_candidate_turn(
         interview.updated_at = datetime.now(UTC)
         session.commit()
         state = _state(session, interview)
-        return state, f"Briefly acknowledge the candidate, then ask exactly this follow-up and wait: {followup}"
+        return TurnOutcome(
+            state,
+            f"Briefly acknowledge the candidate, then ask exactly this follow-up and wait: {followup}",
+            answer.id,
+            prompt=followup,
+        )
 
     interview.current_question_id = None
     interview.current_followup_count = 0
@@ -274,7 +350,10 @@ def process_candidate_turn(
     state = next_question(session, interview_id=interview.id, user_id=user_id)
     if state.current_question is not None:
         if state.stage == "candidate_questions":
-            instruction = "Briefly acknowledge the candidate's last answer, then ask: What questions do you have for me about the role or interview?"
+            instruction = (
+                "Briefly acknowledge the candidate's last answer, then ask: "
+                + CANDIDATE_QUESTIONS_PROMPT
+            )
         elif state.stage == "closing":
             instruction = "Thank the candidate and say the mock interview is complete."
         else:
@@ -284,7 +363,8 @@ def process_candidate_turn(
             )
     else:
         instruction = "Briefly acknowledge the answer and continue the interview naturally."
-    return state, instruction
+    prompt = state.current_question.question_text if state.current_question is not None else None
+    return TurnOutcome(state, instruction, answer.id, prompt=prompt)
 
 
 def get_live_state(session: Session, *, interview_id: UUID, user_id: UUID) -> LiveInterviewState:
@@ -316,7 +396,12 @@ def end_interview(
     return _state(session, interview)
 
 
-def process_voice_turn(interview_id: UUID, transcript: str, settings: Settings) -> str | None:
+def process_voice_turn(
+    interview_id: UUID,
+    transcript: str,
+    settings: Settings,
+    turn_id: str | None = None,
+) -> TurnOutcome | None:
     """Open an isolated database session for a Pipecat transcript callback."""
     from backend.app.db.session import SessionLocal, get_engine
 
@@ -324,17 +409,48 @@ def process_voice_turn(interview_id: UUID, transcript: str, settings: Settings) 
         interview = session.get(InterviewSession, interview_id)
         if interview is None:
             return None
-        _state_value, instruction = process_candidate_turn(
+        outcome = handle_candidate_turn(
             session,
             interview_id=interview_id,
             user_id=interview.user_id,
             transcript=transcript,
             settings=settings,
+            # Looked up at call time so tests can substitute the provider call.
+            followup_decider=_followup_decision,
+            turn_id=turn_id,
         )
         logger.info("voice_timing answer_persistence_completed")
-        if _state_value.current_question is not None:
+        if outcome.state.current_question is not None:
             logger.info("voice_timing next_question_started")
-        return instruction
+        return outcome
+
+
+def append_voice_continuation(interview_id: UUID, answer_id: UUID, transcript: str) -> bool:
+    """Add speech that continued a saved answer before the bot's reply was heard.
+
+    The candidate's words stay with the question they were answering instead of
+    being saved as the answer to a question the candidate has not heard yet.
+    """
+    from backend.app.db.session import SessionLocal, get_engine
+
+    text = transcript.strip()
+    if not text:
+        return False
+    with SessionLocal(bind=get_engine()) as session:
+        interview = session.get(InterviewSession, interview_id, with_for_update=True)
+        answer = session.get(InterviewAnswer, answer_id)
+        if (
+            interview is None
+            or interview.interview_status != "in_progress"
+            or answer is None
+            or answer.interview_id != interview_id
+        ):
+            return False
+        answer.answer_text = f"{answer.answer_text} {text}"
+        interview.updated_at = datetime.now(UTC)
+        session.commit()
+        logger.info("voice_timing answer_continuation_saved")
+        return True
 
 
 def complete_voice_interview(interview_id: UUID) -> None:

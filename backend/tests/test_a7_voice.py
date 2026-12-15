@@ -329,10 +329,10 @@ def test_pipeline_construction_uses_deepgram_groq_cartesia_cascade(
         assert deepgram_settings["interim_results"] is True
         worker = runtime.worker
         await captured["on_assistant_turn_stopped"](
-            None, type("Turn", (), {"interrupted": True})()
+            None, type("Turn", (), {"interrupted": True, "content": ""})()
         )
         await captured["on_assistant_turn_stopped"](
-            None, type("Turn", (), {"interrupted": False})()
+            None, type("Turn", (), {"interrupted": False, "content": "Thank you. That concludes the interview."})()
         )
         assert completed == [context.interview_id]
         await worker.handlers["on_client_ready"](None)

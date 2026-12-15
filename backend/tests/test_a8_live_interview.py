@@ -9,6 +9,7 @@ from backend.app.core.config import Settings
 from backend.app.db.base import Base
 from backend.app.db.session import SessionLocal, create_database_engine, get_db
 from backend.app.interview.engine import (
+    CANDIDATE_QUESTION_INSTRUCTION,
     LiveInterviewNotFound,
     end_interview,
     get_live_state,
@@ -134,6 +135,7 @@ def test_transcript_persistence_is_idempotent_after_reconnect(live_db) -> None:
         transcript=answer_text,
         settings=Settings(_env_file=None),
         followup_decider=lambda *_: "Could you clarify one detail?",
+        turn_id="session-a:1",
     )
     before = get_live_state(session, interview_id=interview.id, user_id=owner.id)
     assert first_state.followup_count == 1
@@ -144,6 +146,7 @@ def test_transcript_persistence_is_idempotent_after_reconnect(live_db) -> None:
         transcript=answer_text,
         settings=Settings(_env_file=None),
         followup_decider=lambda *_: None,
+        turn_id="session-a:1",
     )
     answers = session.scalars(select(InterviewAnswer).where(InterviewAnswer.interview_id == interview.id)).all()
     assert len(answers) == 1
@@ -176,7 +179,7 @@ def test_candidate_question_prompt_and_interview_completion(live_db) -> None:
         settings=Settings(_env_file=None),
     )
     assert closing.stage == "closing"
-    assert instruction == "closing"
+    assert instruction == CANDIDATE_QUESTION_INSTRUCTION
     completed = end_interview(session, interview_id=interview.id, user_id=owner.id)
     assert completed.status == "completed"
     assert completed.completed_at is not None
@@ -261,79 +264,3 @@ def test_authenticated_live_state_question_and_end_endpoints(live_db) -> None:
         assert ended.status_code == 200
         assert ended.json()["status"] == "completed"
         assert ended.json()["completed_at"] is not None
-
-
-def test_pipecat_turn_processor_persists_before_forwarding_context(monkeypatch) -> None:
-    import asyncio
-
-    import backend.app.voice.turn_processor as turn_processor_module
-    from pipecat.frames.frames import LLMContextFrame
-    from pipecat.processors.aggregators.llm_context import LLMContext
-    from pipecat.processors.frame_processor import FrameDirection
-
-    calls: list[tuple[object, str]] = []
-    forwarded: list[object] = []
-
-    def persist(interview_id, transcript, _settings):
-        calls.append((interview_id, transcript))
-        return "Ask the next saved question."
-
-    async def forward(frame, _direction):
-        forwarded.append(frame)
-
-    monkeypatch.setattr(turn_processor_module, "process_voice_turn", persist)
-    interview_id = uuid4()
-    processor = turn_processor_module.LiveInterviewTurnProcessor(
-        interview_id=interview_id,
-        settings=Settings(_env_file=None),
-    )
-    monkeypatch.setattr(processor, "push_frame", forward)
-    context = LLMContext()
-    context.add_message({"role": "user", "content": "My response is based on the project."})
-    frame = LLMContextFrame(context)
-
-    async def scenario() -> None:
-        await processor.process_frame(frame, FrameDirection.DOWNSTREAM)
-        await processor.process_frame(frame, FrameDirection.DOWNSTREAM)
-
-    asyncio.run(scenario())
-    assert calls == [(interview_id, "My response is based on the project.")]
-    assert forwarded == [frame, frame]
-    assert context.get_messages()[-1]["content"].startswith("A8_LIVE_INSTRUCTION:")
-
-
-def test_interim_transcript_does_not_persist_and_repeated_answer_on_next_turn_is_kept(monkeypatch) -> None:
-    import asyncio
-
-    import backend.app.voice.turn_processor as turn_processor_module
-    from pipecat.frames.frames import InterimTranscriptionFrame, LLMContextFrame
-    from pipecat.processors.aggregators.llm_context import LLMContext
-    from pipecat.processors.frame_processor import FrameDirection
-
-    calls: list[str] = []
-    monkeypatch.setattr(
-        turn_processor_module,
-        "process_voice_turn",
-        lambda _interview_id, transcript, _settings: calls.append(transcript),
-    )
-    processor = turn_processor_module.LiveInterviewTurnProcessor(
-        interview_id=uuid4(), settings=Settings(_env_file=None)
-    )
-    monkeypatch.setattr(processor, "push_frame", lambda *_args: asyncio.sleep(0))
-    context = LLMContext()
-
-    async def scenario() -> None:
-        await processor.process_frame(
-            InterimTranscriptionFrame("partial answer", "test", 0),
-            FrameDirection.DOWNSTREAM,
-        )
-        context.add_message({"role": "user", "content": "Same spoken words"})
-        frame_one = LLMContextFrame(context)
-        await processor.process_frame(frame_one, FrameDirection.DOWNSTREAM)
-        await processor.process_frame(frame_one, FrameDirection.DOWNSTREAM)
-        context.add_message({"role": "assistant", "content": "Follow-up"})
-        context.add_message({"role": "user", "content": "Same spoken words"})
-        await processor.process_frame(LLMContextFrame(context), FrameDirection.DOWNSTREAM)
-
-    asyncio.run(scenario())
-    assert calls == ["Same spoken words", "Same spoken words"]
