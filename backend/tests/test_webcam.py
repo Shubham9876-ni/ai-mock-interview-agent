@@ -18,6 +18,7 @@ from backend.app.db.session import SessionLocal, create_database_engine, get_db
 from backend.app.interview.engine import end_interview
 from backend.app.models import InterviewSession, User, WebcamSession
 from backend.app.vision.frame_analyzer import (
+    FACE_MODEL_POINTS,
     FrameAnalysis,
     YuNetFrameAnalyzer,
     analyze_detections,
@@ -107,9 +108,6 @@ def test_multiple_face_detection_and_head_direction_thresholds() -> None:
     result = analyze_detections(rows, 320, 240)
     assert result.face_count == 2
     assert not result.looking_away
-    assert classify_head_direction(0, 24.9) == ("center", False)
-    assert classify_head_direction(0, 25.0) == ("right", True)
-    assert classify_head_direction(20, 0) == ("down", True)
     single = analyze_detections(
         [[0.0] * 15],
         320,
@@ -120,33 +118,176 @@ def test_multiple_face_detection_and_head_direction_thresholds() -> None:
     assert single.looking_away
 
 
-def test_head_pose_estimator_returns_approximate_direction_for_projected_landmarks() -> None:
-    face_model = np.asarray(
-        [
-            (-225.0, 170.0, -135.0),
-            (225.0, 170.0, -135.0),
-            (0.0, 0.0, 0.0),
-            (-150.0, -150.0, -125.0),
-            (150.0, -150.0, -125.0),
-        ],
-        dtype=np.float64,
+# --- H8: head direction from controlled landmark geometry -------------------
+#
+# Frames are raw (unmirrored) camera images in pixel coordinates: x grows to the
+# image's right and y grows DOWN. "right"/"left" are the candidate's own sides,
+# so a candidate turning to their right moves their nose toward the image's left.
+
+FRAME_WIDTH, FRAME_HEIGHT = 640, 480
+CAMERA = np.asarray(
+    [[FRAME_WIDTH, 0, FRAME_WIDTH / 2], [0, FRAME_WIDTH, FRAME_HEIGHT / 2], [0, 0, 1]],
+    dtype=np.float64,
+)
+
+
+def _projected_landmarks(pitch: float = 0.0, yaw: float = 0.0, roll: float = 0.0) -> np.ndarray:
+    """Project the face model rotated by known angles (degrees) into the image."""
+    rotation = (
+        cv2.Rodrigues(np.asarray([np.deg2rad(pitch), 0.0, 0.0]))[0]
+        @ cv2.Rodrigues(np.asarray([0.0, np.deg2rad(yaw), 0.0]))[0]
+        @ cv2.Rodrigues(np.asarray([0.0, 0.0, np.deg2rad(roll)]))[0]
     )
-    width, height = 320, 240
-    camera = np.asarray(
-        [[width, 0, width / 2], [0, width, height / 2], [0, 0, 1]],
-        dtype=np.float64,
+    points, _ = cv2.projectPoints(
+        np.asarray(FACE_MODEL_POINTS, dtype=np.float64),
+        cv2.Rodrigues(rotation)[0],
+        np.asarray([0.0, 0.0, 1500.0]),
+        CAMERA,
+        np.zeros(4),
     )
-    rotation = np.asarray([[0.0], [np.deg2rad(35)], [0.0]])
-    image_points, _ = cv2.projectPoints(
-        face_model,
-        rotation,
-        np.asarray([[0.0], [0.0], [900.0]]),
-        camera,
-        np.zeros((4, 1)),
-    )
-    pose = estimate_head_pose(image_points.reshape(-1, 2), width, height)
+    return points.reshape(-1, 2)
+
+
+def _hand_made_face(nose_dx: float = 0.0, nose_dy: float = 0.0) -> list[list[float]]:
+    """Plain image-space landmarks, independent of the 3D model: eyes above the
+    nose, mouth below it. Moving the nose simulates turning or tilting."""
+    cx, cy = 320.0, 240.0
+    return [
+        [cx - 45, cy - 35],
+        [cx + 45, cy - 35],
+        [cx + nose_dx, cy + nose_dy],
+        [cx - 30, cy + 35],
+        [cx + 30, cy + 35],
+    ]
+
+
+def _direction(landmarks) -> str:
+    pose = estimate_head_pose(landmarks, FRAME_WIDTH, FRAME_HEIGHT)
+    return classify_head_direction(*(pose if pose else (None, None)))[0]
+
+
+def test_face_model_matches_image_orientation() -> None:
+    eye_left, eye_right, nose, mouth_left, mouth_right = _projected_landmarks()
+    # Eyes appear above the nose and the mouth below it (image y grows downward).
+    assert eye_left[1] < nose[1] < mouth_left[1]
+    assert eye_right[1] < nose[1] < mouth_right[1]
+    assert eye_left[0] < nose[0] < eye_right[0]
+
+
+def test_frontal_face_is_center() -> None:
+    pose = estimate_head_pose(_projected_landmarks(), FRAME_WIDTH, FRAME_HEIGHT)
+
     assert pose is not None
-    assert classify_head_direction(*pose) == ("right", True)
+    assert abs(pose[0]) < 1 and abs(pose[1]) < 1
+    assert classify_head_direction(*pose) == ("center", False)
+    assert _direction(_hand_made_face()) == "center"
+
+
+@pytest.mark.parametrize(
+    ("pitch", "yaw", "expected"),
+    [
+        (0, 35, "right"),
+        (0, -35, "left"),
+        (-30, 0, "up"),
+        (30, 0, "down"),
+    ],
+)
+def test_projected_head_turns_are_classified(pitch, yaw, expected) -> None:
+    pose = estimate_head_pose(_projected_landmarks(pitch, yaw), FRAME_WIDTH, FRAME_HEIGHT)
+
+    assert pose is not None
+    assert pose[0] == pytest.approx(pitch, abs=1)
+    assert pose[1] == pytest.approx(yaw, abs=1)
+    assert classify_head_direction(*pose) == (expected, True)
+
+
+@pytest.mark.parametrize(
+    ("nose_dx", "nose_dy", "expected"),
+    [
+        # Candidate turns to their right: nose moves toward the image's left.
+        (-25, 0, "right"),
+        (25, 0, "left"),
+        (0, -20, "up"),
+        (0, 28, "down"),
+    ],
+)
+def test_hand_made_landmarks_give_expected_direction(nose_dx, nose_dy, expected) -> None:
+    assert _direction(_hand_made_face(nose_dx, nose_dy)) == expected
+
+
+@pytest.mark.parametrize(
+    ("pitch", "yaw", "roll"),
+    [(10, 0, 0), (-10, 0, 0), (0, 12, 0), (0, -12, 0), (8, 8, 0), (0, 0, 15)],
+)
+def test_small_natural_movements_stay_center(pitch, yaw, roll) -> None:
+    assert _direction(_projected_landmarks(pitch, yaw, roll)) == "center"
+
+
+def test_landmark_noise_on_a_frontal_face_does_not_change_direction() -> None:
+    rng = np.random.default_rng(8)
+    frontal = _projected_landmarks()
+
+    directions = {
+        _direction(frontal + rng.normal(0.0, 2.0, frontal.shape)) for _ in range(100)
+    }
+
+    assert directions == {"center"}
+
+
+def test_landmark_label_order_does_not_change_the_result() -> None:
+    landmarks = _projected_landmarks(0, 35).tolist()
+    swapped = [landmarks[1], landmarks[0], landmarks[2], landmarks[4], landmarks[3]]
+
+    assert estimate_head_pose(swapped, FRAME_WIDTH, FRAME_HEIGHT) == pytest.approx(
+        estimate_head_pose(landmarks, FRAME_WIDTH, FRAME_HEIGHT)
+    )
+
+
+def test_direction_threshold_boundaries() -> None:
+    assert classify_head_direction(0, 24.9) == ("center", False)
+    assert classify_head_direction(0, 25.0) == ("right", True)
+    assert classify_head_direction(0, -24.9) == ("center", False)
+    assert classify_head_direction(0, -25.0) == ("left", True)
+    assert classify_head_direction(19.9, 0) == ("center", False)
+    assert classify_head_direction(20.0, 0) == ("down", True)
+    assert classify_head_direction(-19.9, 0) == ("center", False)
+    assert classify_head_direction(-20.0, 0) == ("up", True)
+    # A large turn is reported before a tilt when both exceed their thresholds.
+    assert classify_head_direction(30, -30) == ("left", True)
+    assert classify_head_direction(None, 0) == ("unknown", False)
+    assert classify_head_direction(0, None) == ("unknown", False)
+
+
+@pytest.mark.parametrize(
+    "landmarks",
+    [
+        [],
+        [[1.0, 2.0]] * 4,
+        [[100.0, 100.0]] * 5,  # every point identical
+        [[300.0, 200.0], [302.0, 200.0], [301.0, 220.0], [290.0, 240.0], [310.0, 240.0]],  # eyes 2 px apart
+        [[float("nan"), 0.0], [340.0, 200.0], [320.0, 240.0], [290.0, 270.0], [350.0, 270.0]],
+        [[300.0, 200.0, 1.0], [340.0, 200.0], [320.0, 240.0], [290.0, 270.0], [350.0, 270.0]],
+    ],
+)
+def test_invalid_landmarks_give_no_pose(landmarks) -> None:
+    assert estimate_head_pose(landmarks, FRAME_WIDTH, FRAME_HEIGHT) is None
+
+
+def test_detector_rows_with_missing_or_invalid_faces() -> None:
+    assert analyze_detections(None, 320, 240) == FrameAnalysis(0, None, False)
+    assert analyze_detections([], 320, 240) == FrameAnalysis(0, None, False)
+    assert analyze_detections([[0.0] * 15] * 2, 320, 240) == FrameAnalysis(2, None, False)
+    # Too few values to hold the five landmarks.
+    assert analyze_detections([[0.0] * 10], 320, 240) == FrameAnalysis(1, "unknown", False)
+    # Landmarks that cannot produce a pose are reported as unknown, not as a direction.
+    assert analyze_detections([[0.0] * 15], 320, 240) == FrameAnalysis(1, "unknown", False)
+
+
+def test_frontal_detector_row_is_center_end_to_end() -> None:
+    landmarks = _projected_landmarks()
+    row = [200.0, 150.0, 240.0, 260.0, *landmarks.reshape(-1).tolist(), 0.95]
+
+    assert analyze_detections([row], FRAME_WIDTH, FRAME_HEIGHT) == FrameAnalysis(1, "center", False)
 
 
 def test_looking_away_confirmation_ignores_short_movement_and_tracks_long_interval(webcam_db) -> None:

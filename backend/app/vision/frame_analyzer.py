@@ -11,6 +11,25 @@ from threading import Lock
 MODEL_PATH = Path(__file__).parent / "assets" / "face_detection_yunet_2023mar.onnx"
 MAX_FRAME_BYTES = 512_000
 MAX_FRAME_DIMENSION = 640
+# Generic 3D positions of YuNet's five landmarks, in the same orientation as
+# OpenCV's camera and image coordinates: x to the image's right, y DOWN the
+# image, z AWAY from the camera. A face looking straight at the camera then has
+# no rotation (pitch = yaw = 0). The eyes sit above the nose (negative y), the
+# mouth below it (positive y), and both lie behind the nose tip (positive z).
+# The order is: eye on the image's left, eye on the image's right, nose tip,
+# mouth corner on the image's left, mouth corner on the image's right.
+FACE_MODEL_POINTS = (
+    (-225.0, -170.0, 135.0),
+    (225.0, -170.0, 135.0),
+    (0.0, 0.0, 0.0),
+    (-150.0, 150.0, 125.0),
+    (150.0, 150.0, 125.0),
+)
+# Angles beyond this are not plausible for a face YuNet can still detect, so
+# such a pose solution is reported as unknown rather than as a direction.
+MAX_PLAUSIBLE_ANGLE_DEGREES = 80.0
+# Eyes closer together than this (in pixels) cannot give a usable pose.
+MIN_EYE_DISTANCE_PIXELS = 4.0
 
 
 class FrameAnalysisError(ValueError):
@@ -37,7 +56,13 @@ def classify_head_direction(
     yaw_threshold: float = 25.0,
     pitch_threshold: float = 20.0,
 ) -> tuple[str, bool]:
-    """Classify an approximate camera-relative direction using configured thresholds."""
+    """Classify head direction from the candidate's own point of view.
+
+    ``yaw`` is positive when the candidate turns to their own right and
+    ``pitch`` is positive when they tilt their head down (see
+    ``estimate_head_pose``). Angles strictly inside the thresholds count as
+    ``center``, so small natural movements do not change the direction.
+    """
     if pitch_degrees is None or yaw_degrees is None:
         return "unknown", False
     if yaw_degrees >= yaw_threshold:
@@ -51,46 +76,72 @@ def classify_head_direction(
     return "center", False
 
 
+def _ordered_landmarks(landmarks: Sequence[Sequence[float]]) -> list[list[float]]:
+    """Put each eye pair and mouth-corner pair in image left-to-right order.
+
+    This matches ``FACE_MODEL_POINTS`` without relying on how the detector
+    labels the left and right points.
+    """
+    left_eye, right_eye = sorted(landmarks[:2], key=lambda point: point[0])
+    left_mouth, right_mouth = sorted(landmarks[3:5], key=lambda point: point[0])
+    return [list(left_eye), list(right_eye), list(landmarks[2]), list(left_mouth), list(right_mouth)]
+
+
 def estimate_head_pose(
     landmarks: Sequence[Sequence[float]], width: int, height: int
 ) -> tuple[float, float] | None:
-    """Estimate pitch/yaw from YuNet's two eyes, nose and two mouth landmarks."""
+    """Estimate (pitch, yaw) in degrees from YuNet's five face landmarks.
+
+    The frame is the raw, unmirrored camera image, so the candidate's right
+    side appears on the image's left. Returned signs:
+
+    * yaw > 0: the candidate turned to their own right (nose moves toward the
+      image's left); yaw < 0: turned to their left.
+    * pitch > 0: head tilted down (nose drops relative to the eyes);
+      pitch < 0: head tilted up.
+
+    Returns ``None`` when the landmarks are invalid or the pose is implausible.
+    """
     if len(landmarks) != 5:
         return None
+    import math
+
     import cv2
     import numpy as np
 
     try:
-        image_points = np.asarray(landmarks, dtype=np.float64)
-        # YuNet order: subject-right eye, subject-left eye, nose, right mouth,
-        # left mouth. Coordinates use the corresponding generic 3D face points.
-        model_points = np.asarray(
-            [
-                (-225.0, 170.0, -135.0),
-                (225.0, 170.0, -135.0),
-                (0.0, 0.0, 0.0),
-                (-150.0, -150.0, -125.0),
-                (150.0, -150.0, -125.0),
-            ],
-            dtype=np.float64,
-        )
+        if any(len(point) != 2 for point in landmarks):
+            return None
+        points = _ordered_landmarks(landmarks)
+        image_points = np.asarray(points, dtype=np.float64)
+        if not np.all(np.isfinite(image_points)):
+            return None
+        if math.dist(points[0], points[1]) < MIN_EYE_DISTANCE_PIXELS:
+            return None
+        model_points = np.asarray(FACE_MODEL_POINTS, dtype=np.float64)
         focal_length = float(width)
         camera_matrix = np.asarray(
             [[focal_length, 0, width / 2], [0, focal_length, height / 2], [0, 0, 1]],
             dtype=np.float64,
         )
-        success, rotation_vector, _translation = cv2.solvePnP(
+        success, rotation_vector, translation = cv2.solvePnP(
             model_points,
             image_points,
             camera_matrix,
             np.zeros((4, 1), dtype=np.float64),
             flags=cv2.SOLVEPNP_SQPNP,
         )
-        if not success:
+        # A real face is in front of the camera (positive depth).
+        if not success or float(translation[2][0]) <= 0:
             return None
         rotation_matrix, _ = cv2.Rodrigues(rotation_vector)
         angles = cv2.RQDecomp3x3(rotation_matrix)[0]
-        return float(angles[0]), float(angles[1])
+        pitch, yaw = float(angles[0]), float(angles[1])
+        if not (math.isfinite(pitch) and math.isfinite(yaw)):
+            return None
+        if abs(pitch) > MAX_PLAUSIBLE_ANGLE_DEGREES or abs(yaw) > MAX_PLAUSIBLE_ANGLE_DEGREES:
+            return None
+        return pitch, yaw
     except (cv2.error, AttributeError, IndexError, TypeError, ValueError):
         return None
 
