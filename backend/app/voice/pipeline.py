@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -11,22 +11,26 @@ from backend.app.core.config import Settings
 from backend.app.interview.engine import (
     complete_voice_interview,
     initial_voice_instruction,
+    low_latency_reasoning_effort,
 )
 from backend.app.voice.context import (
     VoiceInterviewContext,
     build_interviewer_instruction,
 )
-from backend.app.voice.turn_processor import LiveInterviewTurnProcessor
+from backend.app.voice.timing import VoiceTurnTimeline
+from backend.app.voice.turn_processor import LiveInterviewTurnProcessor, apply_instruction
 from loguru import logger
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.audio.vad.vad_analyzer import VADParams
 from pipecat.frames.frames import (
+    BotStartedSpeakingFrame,
     InterruptionFrame,
     LLMContextFrame,
     LLMFullResponseEndFrame,
     LLMRunFrame,
     LLMTextFrame,
     TTSAudioRawFrame,
+    TTSSpeakFrame,
     TTSStoppedFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
@@ -43,59 +47,130 @@ from pipecat.services.groq.llm import GroqLLMService
 from pipecat.transports.base_transport import TransportParams
 from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
 from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
+from pipecat.turns.user_start.min_words_user_turn_start_strategy import (
+    MinWordsUserTurnStartStrategy,
+)
+from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.workers.runner import WorkerRunner
+
+# The browser refreshes its question display when it receives this message.
+QUESTION_CHANGED_MESSAGE = "interview_question_changed"
+# Groq client limits. The SDK default (2 retries that wait out Groq's
+# ``retry-after``, 600 s timeout) let one rate-limited turn stall for 20 s or
+# more with no signal. One retry keeps a brief 429 recoverable.
+LLM_MAX_RETRIES = 1
+LLM_REQUEST_TIMEOUT_SECONDS = 20.0
+# Room for low-effort reasoning plus a short spoken reply.
+LLM_MAX_COMPLETION_TOKENS = 400
+LLM_TIMEOUT_NOTICE = "Sorry, I lost the connection for a moment. Could you say that again?"
+
+
+class InterviewGroqLLMService(GroqLLMService):
+    """Groq service whose HTTP client has bounded retries and a request timeout."""
+
+    def create_client(self, api_key=None, base_url=None, **kwargs):
+        client = super().create_client(api_key=api_key, base_url=base_url, **kwargs)
+        return client.with_options(
+            max_retries=LLM_MAX_RETRIES, timeout=LLM_REQUEST_TIMEOUT_SECONDS
+        )
+
+
+def interviewer_llm_settings(settings: Settings, system_instruction: str) -> GroqLLMService.Settings:
+    """Groq settings for short, low-latency spoken interviewer turns."""
+    options: dict[str, Any] = {
+        "model": settings.groq_model,
+        "system_instruction": system_instruction,
+        "max_completion_tokens": LLM_MAX_COMPLETION_TOKENS,
+    }
+    effort = low_latency_reasoning_effort(settings.groq_model)
+    if effort:
+        options["reasoning_effort"] = effort
+    return GroqLLMService.Settings(**options)
+
+
+def user_turn_strategies(settings: Settings) -> UserTurnStrategies:
+    """Turn start strategies that keep barge-in but ignore short noises and echo.
+
+    Pipecat's default starts a user turn (and interrupts the bot) on any
+    detected voice. While the bot speaks, that also fires on a "yes" or
+    "mm-hm", on coughs, and on speaker echo. Here an interruption needs
+    ``voice_interrupt_min_words`` transcribed words while the bot is speaking,
+    and one word otherwise. Stop strategies stay at Pipecat's default (Smart
+    Turn), which decides when an answer is finished.
+    """
+    return UserTurnStrategies(
+        start=[MinWordsUserTurnStartStrategy(min_words=settings.voice_interrupt_min_words)]
+    )
+
+
+def register_user_turn_handlers(user_aggregator, timeline: VoiceTurnTimeline) -> None:
+    """Attach timing handlers to the user aggregator's turn events.
+
+    Signatures follow Pipecat 1.18: ``on_user_turn_stopped`` is called with
+    ``(aggregator, strategy, message)`` and ``on_user_turn_message_added`` with
+    ``(aggregator, message)``. Only lengths are logged, never the text.
+    """
+
+    @user_aggregator.event_handler("on_user_turn_message_added")
+    async def on_user_turn_message_added(_aggregator, _message) -> None:
+        # Fired (as a task) when a turn's text is written to the context; it
+        # runs before on_user_turn_stopped's task and only for turns with text.
+        timeline.transcript_added()
+        timeline.mark("final_transcript_added_to_context")
+
+    @user_aggregator.event_handler("on_user_turn_stopped")
+    async def on_user_turn_stopped(_aggregator, _strategy, message) -> None:
+        words = len((message.content or "").split())
+        timeline.mark("user_turn_stopped" if words else "empty_user_turn", words=words)
 
 
 class VoiceTimingProcessor(FrameProcessor):
     """Log voice stage timings without logging transcript text or audio data."""
 
-    def __init__(self, timing: dict[str, float], stage: str) -> None:
+    def __init__(
+        self,
+        timeline: VoiceTurnTimeline,
+        stage: str,
+        on_bot_started_speaking: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         super().__init__()
-        self._timing = timing
+        self._timeline = timeline
         self._stage = stage
+        self._on_bot_started_speaking = on_bot_started_speaking
         self._audio_frames = 0
         self._interrupted = False
 
     async def process_frame(self, frame, direction):
         await super().process_frame(frame, direction)
-        now = time.perf_counter()
+        timeline = self._timeline
         if self._stage == "request" and isinstance(frame, LLMContextFrame):
-            self._timing["groq_request_started"] = now
-            self._timing.pop("first_llm_token", None)
             self._interrupted = False
-            logger.info("voice_timing groq_request_started")
+            timeline.mark("groq_request_started")
         elif self._stage == "llm" and isinstance(frame, LLMTextFrame):
-            if "first_llm_token" not in self._timing:
-                self._timing["first_llm_token"] = now
-                started = self._timing.get("groq_request_started")
-                logger.info(
-                    "voice_timing first_llm_token latency_ms={}",
-                    round((now - started) * 1000) if started else None,
-                )
+            timeline.mark("groq_first_token", once=True)
         elif self._stage == "llm" and isinstance(frame, LLMFullResponseEndFrame):
-            started = self._timing.pop("groq_request_started", None)
-            logger.info(
-                "voice_timing llm_response_completed latency_ms={}",
-                round((now - started) * 1000) if started else None,
-            )
+            timeline.mark("groq_request_completed")
         elif self._stage == "tts" and isinstance(frame, TTSAudioRawFrame):
             self._audio_frames += 1
             if self._audio_frames == 1:
-                first_token = self._timing.get("first_llm_token")
-                logger.info(
-                    "voice_timing first_tts_audio latency_ms={}",
-                    round((now - first_token) * 1000) if first_token else None,
-                )
+                timeline.mark("first_tts_audio")
         elif self._stage == "tts" and isinstance(frame, TTSStoppedFrame):
-            logger.info(
-                "voice_timing last_tts_audio_delivered frames={} interrupted={}",
-                self._audio_frames,
-                self._interrupted,
+            timeline.mark(
+                "final_tts_audio_delivered",
+                frames=self._audio_frames,
+                interrupted=self._interrupted,
             )
             self._audio_frames = 0
+        elif (
+            self._stage == "tts"
+            and isinstance(frame, BotStartedSpeakingFrame)
+            and direction == FrameDirection.DOWNSTREAM
+            and self._on_bot_started_speaking is not None
+        ):
+            await self._on_bot_started_speaking()
         if self._stage == "tts" and isinstance(frame, InterruptionFrame):
             self._interrupted = True
-            logger.info("voice_timing assistant_output_interrupted")
+            timeline.mark("assistant_output_interrupted")
         await self.push_frame(frame, direction)
 
 
@@ -158,39 +233,57 @@ async def start_interview_pipeline(
         api_key=cartesia_key,
         settings=CartesiaTTSService.Settings(voice=voice_id),
     )
-    llm = GroqLLMService(
+    llm = InterviewGroqLLMService(
         api_key=groq_key,
         base_url="https://api.groq.com/openai/v1",
-        settings=GroqLLMService.Settings(
-            model=settings.groq_model,
-            system_instruction=build_interviewer_instruction(context),
-        ),
+        settings=interviewer_llm_settings(settings, build_interviewer_instruction(context)),
     )
     llm_context = LLMContext()
+    # Pipecat's Smart Turn decides when an answer is finished; VAD only marks
+    # silence. stop_secs is kept at Pipecat's recommended 0.2 s, which its
+    # built-in Deepgram latency figure assumes. The old 0.6 s delayed every
+    # Deepgram finalize by 0.4 s and left no wait for the final transcript.
     vad_analyzer = await asyncio.to_thread(
         SileroVADAnalyzer,
-        params=VADParams(stop_secs=settings.voice_endpointing_ms / 1000),
+        params=VADParams(stop_secs=settings.voice_vad_stop_secs),
     )
-    voice_timing: dict[str, float] = {}
+    timeline = VoiceTurnTimeline()
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
         llm_context,
-        user_params=LLMUserAggregatorParams(vad_analyzer=vad_analyzer),
+        user_params=LLMUserAggregatorParams(
+            vad_analyzer=vad_analyzer,
+            user_turn_strategies=user_turn_strategies(settings),
+        ),
     )
     turn_processor = LiveInterviewTurnProcessor(
-        interview_id=context.interview_id, settings=settings
+        interview_id=context.interview_id, settings=settings, timeline=timeline
     )
+    worker_ref: dict[str, PipelineWorker] = {}
+
+    async def notify_question_changed() -> None:
+        # Sent when the bot starts speaking a reply that carries a new
+        # question, so the browser shows it as it is spoken. The browser then
+        # reads the confirmed state from the API; nothing here is optimistic.
+        update = turn_processor.take_question_changed()
+        if update is None:
+            return
+        timeline.mark("question_delivery_started")
+        await worker_ref["worker"].rtvi.send_server_message(
+            {"type": QUESTION_CHANGED_MESSAGE, "turn_id": timeline.turn_id, **update}
+        )
+
     pipeline = Pipeline(
         [
             transport.input(),
             stt,
             user_aggregator,
             turn_processor,
-            VoiceTimingProcessor(voice_timing, "request"),
+            VoiceTimingProcessor(timeline, "request"),
             llm,
-            VoiceTimingProcessor(voice_timing, "llm"),
+            VoiceTimingProcessor(timeline, "llm"),
             tts,
             transport.output(),
-            VoiceTimingProcessor(voice_timing, "tts"),
+            VoiceTimingProcessor(timeline, "tts", notify_question_changed),
             assistant_aggregator,
         ]
     )
@@ -199,32 +292,31 @@ async def start_interview_pipeline(
         params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
         observers=[],
     )
+    worker_ref["worker"] = worker
     runner = WorkerRunner(handle_sigint=False)
     await runner.add_workers(worker)
 
-    @user_aggregator.event_handler("on_user_turn_stopped")
-    async def on_user_turn_stopped(_aggregator, _message) -> None:
-        voice_timing["candidate_speech_end"] = time.perf_counter()
-        logger.info("voice_timing candidate_speech_end")
+    register_user_turn_handlers(user_aggregator, timeline)
 
-    @user_aggregator.event_handler("on_user_turn_message_added")
-    async def on_user_turn_message_added(_aggregator, _message) -> None:
-        stopped = voice_timing.get("candidate_speech_end")
-        logger.info(
-            "voice_timing final_stt_transcript_received latency_ms={}",
-            round((time.perf_counter() - stopped) * 1000) if stopped else None,
-        )
+    @llm.event_handler("on_completion_timeout")
+    async def on_completion_timeout(_service) -> None:
+        # The candidate would otherwise hear nothing. Their next words are
+        # added to the same answer (the reply was not heard), and the bot then
+        # retries the same instruction.
+        timeline.mark("groq_request_timed_out")
+        await worker.queue_frames([TTSSpeakFrame(LLM_TIMEOUT_NOTICE)])
 
     @worker.rtvi.event_handler("on_client_ready")
     async def on_client_ready(rtvi) -> None:
         opening = await asyncio.to_thread(initial_voice_instruction, context.interview_id)
-        llm_context.add_message(
-            {
-                "role": "developer",
-                "content": opening
-                or "Begin the prepared mock interview now and ask one saved question at a time.",
-            }
+        # The opening uses the live-instruction slot, so the first saved
+        # answer's instruction replaces it instead of leaving it in context.
+        apply_instruction(
+            llm_context,
+            opening or "Begin the prepared mock interview now and ask one saved question at a time.",
         )
+        turn_processor.mark_question_changed()
+        timeline.mark("opening_instruction_ready")
         await worker.queue_frames([LLMRunFrame()])
 
     @assistant_aggregator.event_handler("on_assistant_turn_stopped")

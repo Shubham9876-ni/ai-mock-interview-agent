@@ -6,6 +6,7 @@
       {
         "id": "b93de703216d9556",
         "type": "tabs",
+        "dimension": 32.48081841432225,
         "children": [
           {
             "id": "a088c6bffd209898",
@@ -41,6 +42,7 @@
       {
         "id": "9f0181d8dfd1e859",
         "type": "tabs",
+        "dimension": 67.51918158567774,
         "children": [
           {
             "id": "eba40d6db3200f70",
@@ -221,9 +223,9 @@
   },
   "active": "d07a7ced1de80942",
   "lastOpenFiles": [
-    "Screenshot from 2026-12-13 18-00-01.png",
-    "Pasted image 20261211010201.png",
+    "ai-mock-intervew-agent.md",
     "Welcome.md",
-    "ai-mock-intervew-agent.md"
+    "Screenshot from 2026-12-13 18-00-01.png",
+    "Pasted image 20261211010201.png"
   ]
 }

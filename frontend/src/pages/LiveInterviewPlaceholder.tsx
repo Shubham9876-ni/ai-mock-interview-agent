@@ -12,6 +12,7 @@ import type { Interview, LiveInterviewState, LiveInterviewStage } from "../types
 import { getErrorMessage } from "../utils/errors";
 import { mapTransportState, type VoiceUiStatus } from "../utils/voiceStatus";
 import { isInterviewClosed, shouldFinishLiveSession } from "../utils/liveCompletion";
+import { createLatestRequestGate, isQuestionChangedMessage, livePollIntervalMs, sameLiveState } from "../utils/liveQuestionSync";
 import WebcamMonitoringPanel, { type WebcamMonitoringPanelHandle } from "../components/interview/WebcamMonitoringPanel";
 
 const API_ORIGIN = (import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000").replace(/\/$/, "");
@@ -55,6 +56,10 @@ export default function LiveInterviewPlaceholder() {
   const sessionIdRef = useRef("");
   // Set once the page starts shutting the interview down, so it happens once.
   const finishingRef = useRef(false);
+  // Only the newest live-state response is shown (polls and server pushes overlap).
+  const stateGateRef = useRef(createLatestRequestGate());
+  const statusRef = useRef<VoiceUiStatus>("idle");
+  useEffect(() => { statusRef.current = status; }, [status]);
 
   // The backend completes the interview by itself after the closing remarks.
   // Turn off the microphone, webcam and voice connection to match.
@@ -104,18 +109,33 @@ export default function LiveInterviewPlaceholder() {
     return () => window.clearInterval(timer);
   }, []);
 
+  // Re-read the question from the backend. The page never advances the
+  // question itself: it shows exactly what the backend has saved.
+  const refreshLiveState = useCallback(async (turnId?: string) => {
+    const request = stateGateRef.current.begin();
+    try {
+      const state = await getLiveInterviewState(interviewId);
+      if (!stateGateRef.current.isLatest(request)) return;
+      setLiveState((previous) => {
+        if (sameLiveState(previous, state)) return previous;
+        if (turnId && previous?.current_question?.question_text !== state.current_question?.question_text) {
+          // Matches the backend's "voice_timing turn=<id>" log lines.
+          console.info(`voice_timing turn=${turnId} stage=question_displayed`);
+        }
+        return state;
+      });
+      if (shouldFinishLiveSession(state.status, statusRef.current)) void finishAfterServerClosed();
+    } catch {
+      // The next poll or server message tries again.
+    }
+  }, [interviewId, finishAfterServerClosed]);
+
   useEffect(() => {
     if (!interviewId || status === "ended") return;
-    const poll = window.setInterval(() => {
-      getLiveInterviewState(interviewId)
-        .then((state) => {
-          setLiveState(state);
-          if (shouldFinishLiveSession(state.status, status)) void finishAfterServerClosed();
-        })
-        .catch(() => undefined);
-    }, 2500);
+    // A fallback: while connected, the server announces each new question.
+    const poll = window.setInterval(() => { void refreshLiveState(); }, livePollIntervalMs(status));
     return () => window.clearInterval(poll);
-  }, [interviewId, status, finishAfterServerClosed]);
+  }, [interviewId, status, refreshLiveState]);
 
   const start = async () => {
     setError("");
@@ -130,6 +150,7 @@ export default function LiveInterviewPlaceholder() {
       permissionStream.getTracks().forEach((track) => track.stop());
 
       const activeState = await nextLiveQuestion(interviewId);
+      stateGateRef.current.begin(); // Any poll still in flight is now older.
       setLiveState(activeState);
       const voiceSession = await startVoiceSession(interviewId);
       createdSessionId = voiceSession.session_id;
@@ -164,6 +185,10 @@ export default function LiveInterviewPlaceholder() {
           onBotOutput: () => setBotInterrupted(false),
           onBotStartedSpeaking: () => setBotSpeaking(true),
           onBotStoppedSpeaking: () => setBotSpeaking(false),
+          onServerMessage: (data: unknown) => {
+            // Sent when the interviewer starts speaking a new question.
+            if (isQuestionChangedMessage(data)) void refreshLiveState(data.turn_id);
+          },
           onBotInterrupted: () => {
             setBotSpeaking(false);
             setBotInterrupted(true);
@@ -217,6 +242,7 @@ export default function LiveInterviewPlaceholder() {
       await clientRef.current?.disconnect();
       if (sessionId) await endVoiceSession(sessionId, "completed");
       else await endInterview(interviewId, "completed");
+      stateGateRef.current.begin();
       setLiveState(await getLiveInterviewState(interviewId));
       clientRef.current = null;
       setClient(null);

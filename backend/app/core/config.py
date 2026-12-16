@@ -40,8 +40,14 @@ class Settings(BaseSettings):
     deepgram_api_key: SecretStr | None = None
     cartesia_api_key: SecretStr | None = None
     cartesia_voice_id: str | None = None
-    # Keep the VAD silence debounce and Deepgram endpointing aligned.
+    # Deepgram endpointing (silence before Deepgram marks a final result).
     voice_endpointing_ms: int = Field(default=600, ge=300, le=1500)
+    # VAD silence before Pipecat checks whether the answer is finished. Smart
+    # Turn makes that decision, so a short value does not cut answers off;
+    # 0.2 s is Pipecat's recommended value for its STT latency defaults.
+    voice_vad_stop_secs: float = Field(default=0.2, ge=0.1, le=1.0)
+    # Words the candidate must say while the bot is speaking to interrupt it.
+    voice_interrupt_min_words: int = Field(default=3, ge=1, le=10)
     daily_api_key: SecretStr | None = None
     # JSON list of WebRTC ICE servers. TURN credentials should be short-lived.
     pipecat_ice_servers: str = "[]"

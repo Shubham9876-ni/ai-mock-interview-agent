@@ -519,6 +519,32 @@ def _groq_json_schema() -> dict:
     return schema
 
 
+def _json_object_mode_instructions() -> str:
+    """Spell out the output contract for JSON object mode, which has no schema.
+
+    Without it the model chooses its own field names (``question`` instead of
+    ``question_text``, ``resume_based`` as an evidence type), and every item
+    then fails validation.
+    """
+    return (
+        "\n\nOutput format: return only one JSON object whose single key is \"questions\", "
+        "a list of question objects. Every question object must have exactly these keys, "
+        "with these names and value types, and no other keys:\n"
+        '- "question_id": string\n'
+        '- "question_text": string, the question to ask\n'
+        f'- "category": one of {", ".join(json.dumps(c.value) for c in QuestionCategory)}\n'
+        '- "difficulty": one of "easy", "medium", "hard"\n'
+        '- "source_sections": list of resume section labels (empty list when none)\n'
+        '- "supporting_resume_evidence": list of verbatim resume snippets (empty list when none)\n'
+        '- "related_jd_requirement": a verbatim parsed JD requirement, or null\n'
+        '- "generation_reason": string\n'
+        '- "expected_answer_focus": string\n'
+        f'- "evidence_type": one of {", ".join(json.dumps(e.value) for e in EvidenceType)}\n'
+        "The JSON schema of the whole response is:\n"
+        + json.dumps(_groq_json_schema(), separators=(",", ":"))
+    )
+
+
 def generate_interview_questions(
     resume: ResumeIngestion,
     profile: CandidateProfile,
@@ -582,12 +608,22 @@ def generate_interview_questions(
             },
         )
     except BadRequestError:
-        # Some Groq deployments reject an otherwise valid strict schema. JSON
-        # object mode keeps the request usable; Pydantic and evidence validation
-        # below still enforce the complete application contract.
+        # Groq sometimes fails a strict-schema request (for example "max
+        # completion tokens reached before generating a valid document"). JSON
+        # object mode keeps the request usable, but it enforces no schema, so
+        # the field contract is spelled out in the prompt. Pydantic and evidence
+        # validation below still enforce the complete application contract.
+        logger.warning("Strict question schema request failed; retrying in JSON object mode")
+        fallback_messages = [
+            {
+                "role": "system",
+                "content": messages[0]["content"] + _json_object_mode_instructions(),
+            },
+            messages[1],
+        ]
         response = client.chat.completions.create(
             model=model_name,
-            messages=messages,
+            messages=fallback_messages,
             response_format={"type": "json_object"},
         )
     if not response.choices:

@@ -124,7 +124,11 @@ def test_context_uses_owned_resume_and_persisted_questions(voice_api) -> None:
     assert context.questions[0].text.startswith("You built a weather data pipeline")
     assert context.questions[0].supporting_evidence == ("Built a weather data pipeline with Python.",)
     assert "weather data pipeline" in (context.resume_text or "")
-    assert "Saved interview questions" in prompt
+    # The engine supplies each question through a developer instruction, so the
+    # system prompt keeps the role, JD and resume facts but no question list.
+    assert "Data Engineer" in prompt
+    assert "Saved interview questions" not in prompt
+    assert context.questions[0].text not in prompt
     assert "never imply an unlisted skill" in prompt
 
 
@@ -197,13 +201,23 @@ def test_pipeline_construction_uses_deepgram_groq_cartesia_cascade(
             self.kwargs = kwargs
             captured.setdefault("services", {})[type(self).__name__] = kwargs
 
+        def event_handler(self, name):
+            def register(handler):
+                captured[name] = handler
+                return handler
+
+            return register
+
     class FakeContext:
         def __init__(self):
             self.messages = []
             captured["context"] = self
 
-        def add_message(self, message):
-            self.messages.append(message)
+        def get_messages(self):
+            return list(self.messages)
+
+        def set_messages(self, messages):
+            self.messages = list(messages)
 
     class FakeWorker:
         def __init__(self, pipeline, **_kwargs):
@@ -221,6 +235,9 @@ def test_pipeline_construction_uses_deepgram_groq_cartesia_cascade(
 
         async def queue_frames(self, frames):
             self.frames.extend(frames)
+
+        async def send_server_message(self, data):
+            captured.setdefault("server_messages", []).append(data)
 
     class FakeRunner:
         def __init__(self, **_kwargs):
@@ -255,13 +272,13 @@ def test_pipeline_construction_uses_deepgram_groq_cartesia_cascade(
             return register
 
     class FakeParams:
-        def __init__(self, **_kwargs):
-            pass
+        def __init__(self, **kwargs):
+            captured.setdefault("params", []).append(kwargs)
 
     monkeypatch.setattr(pipeline_module, "SmallWebRTCTransport", FakeTransport)
     monkeypatch.setattr(pipeline_module, "DeepgramSTTService", type("FakeSTT", (FakeService,), {}))
     monkeypatch.setattr(pipeline_module, "CartesiaTTSService", type("FakeTTS", (FakeService,), {}))
-    monkeypatch.setattr(pipeline_module, "GroqLLMService", type("FakeLLM", (FakeService,), {}))
+    monkeypatch.setattr(pipeline_module, "InterviewGroqLLMService", type("FakeLLM", (FakeService,), {}))
     monkeypatch.setattr(pipeline_module, "SileroVADAnalyzer", FakeVAD)
     monkeypatch.setattr(pipeline_module, "LLMContext", FakeContext)
     monkeypatch.setattr(
@@ -323,10 +340,22 @@ def test_pipeline_construction_uses_deepgram_groq_cartesia_cascade(
         assert processors[8] == "transport.output"
         assert type(processors[9]).__name__ == "VoiceTimingProcessor"
         assert processors[10].__class__ is FakeAggregators
-        assert captured["vad_params"]["params"].stop_secs == 0.6
+        # VAD stop is Pipecat's recommended 0.2 s; Deepgram endpointing is separate.
+        assert captured["vad_params"]["params"].stop_secs == 0.2
         deepgram_settings = captured["services"]["FakeSTT"]["settings"].values
         assert deepgram_settings["endpointing"] == 600
         assert deepgram_settings["interim_results"] is True
+        llm_settings = captured["services"]["FakeLLM"]["settings"]
+        assert llm_settings.reasoning_effort == "low"
+        assert llm_settings.max_completion_tokens == pipeline_module.LLM_MAX_COMPLETION_TOKENS
+        strategies = next(p for p in captured["params"] if "user_turn_strategies" in p)
+        assert type(strategies["user_turn_strategies"].start[0]).__name__ == (
+            "MinWordsUserTurnStartStrategy"
+        )
+        # Pipecat 1.18 calls on_user_turn_stopped(aggregator, strategy, message).
+        await captured["on_user_turn_stopped"](
+            None, object(), type("Message", (), {"content": "My answer"})()
+        )
         worker = runtime.worker
         await captured["on_assistant_turn_stopped"](
             None, type("Turn", (), {"interrupted": True, "content": ""})()
@@ -336,8 +365,22 @@ def test_pipeline_construction_uses_deepgram_groq_cartesia_cascade(
         )
         assert completed == [context.interview_id]
         await worker.handlers["on_client_ready"](None)
-        assert "Begin the prepared mock interview now" in captured["context"].messages[0]["content"]
+        opening = captured["context"].messages[-1]
+        assert opening["role"] == "developer"
+        assert "Begin the prepared mock interview now" in opening["content"]
         assert type(worker.frames[0]).__name__ == "LLMRunFrame"
+        # When the bot starts speaking the opening question, the browser is told
+        # once to re-read the saved question state.
+        notify = next(
+            p._on_bot_started_speaking
+            for p in processors
+            if getattr(p, "_on_bot_started_speaking", None) is not None
+        )
+        await notify()
+        await notify()
+        assert captured["server_messages"] == [
+            {"type": "interview_question_changed", "turn_id": "t0"}
+        ]
         await runtime.runner.cancel()
         await runtime.task
 

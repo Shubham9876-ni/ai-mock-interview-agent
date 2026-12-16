@@ -25,6 +25,11 @@ from modules.document_ingestion import create_candidate_profile, parse_job_descr
 
 RUBRIC_VERSION = "a9-v2"
 MAX_EVALUATION_COMPLETION_TOKENS = 16_384
+# Groq checks the report against the schema only after the model has written
+# it, and GPT-OSS sometimes leaves out a required field, adds one, or breaks
+# the JSON. Such a response is requested once more before failing.
+MAX_EVALUATION_ATTEMPTS = 2
+_RETRYABLE_CATEGORIES = frozenset({"provider_structured_output_rejected", "invalid_structured_response"})
 CRITERIA = (
     "relevance",
     "technical_accuracy",
@@ -257,6 +262,66 @@ def _build_category_scores(
     return result
 
 
+
+def _request_evaluation(
+    client, settings: Settings, messages: list[dict[str, str]], *, answer_count: int
+) -> EvaluationDraft:
+    """Ask Groq for one report and parse it; failures are logged without content."""
+    try:
+        response = client.chat.completions.create(
+            model=settings.groq_model,
+            messages=messages,
+            response_format={
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "interview_evaluation",
+                    "strict": True,
+                    "schema": EvaluationDraft.model_json_schema(),
+                },
+            },
+            # Groq defaults to a short completion budget. GPT-OSS uses part of that
+            # budget for reasoning, so detailed multi-answer JSON reports can otherwise
+            # be cut off before required fields are emitted.
+            max_completion_tokens=MAX_EVALUATION_COMPLETION_TOKENS,
+            reasoning_effort="low",
+        )
+    except Exception as exc:  # Provider/network exceptions must not leak details to clients.
+        status, code, category = _provider_error_details(exc)
+        _log_evaluation_failure(
+            stage="provider_request",
+            category=category,
+            answer_count=answer_count,
+            exception_class=type(exc).__name__,
+            provider_status=status,
+            provider_code=code,
+        )
+        raise EvaluationGenerationFailed(stage="provider_request", category=category) from exc
+
+    try:
+        content = response.choices[0].message.content if response.choices else None
+        if not content:
+            _log_evaluation_failure(
+                stage="response_parsing",
+                category="empty_provider_response",
+                answer_count=answer_count,
+            )
+            raise EvaluationGenerationFailed(
+                stage="response_parsing", category="empty_provider_response"
+            )
+        return EvaluationDraft.model_validate_json(content)
+    except EvaluationGenerationFailed:
+        raise
+    except (ValidationError, ValueError, TypeError, IndexError, AttributeError) as exc:
+        _log_evaluation_failure(
+            stage="response_parsing",
+            category="invalid_structured_response",
+            answer_count=answer_count,
+            exception_class=type(exc).__name__,
+        )
+        raise EvaluationGenerationFailed(
+            stage="response_parsing", category="invalid_structured_response"
+        ) from exc
+
 def evaluate_completed_interview(
     session: Session, *, interview: InterviewSession, settings: Settings
 ) -> EvaluationReport:
@@ -342,77 +407,43 @@ def evaluate_completed_interview(
         "60–74 adequate but incomplete, 40–59 limited or unclear, 0–39 absent or substantially "
         "incorrect. Be constructive and specific. Link every interview-level strength, improvement, "
         "and recommendation to one or more supplied answer IDs. Recommendations must be practical "
-        "learning actions. Do not make hiring, rejection, or employability decisions. Return only "
-        "JSON matching the requested schema."
+        "learning actions. Do not make hiring, rejection, or employability decisions. "
+        "Keep the report concise so it can be returned completely: at most three sentences per "
+        "explanation; at most three strengths and three improvement areas per question, each one "
+        "short sentence; at most three interview-level strengths, improvement areas, and "
+        "recommendations. Return only one JSON object matching the requested schema. It must "
+        "include every required field: answer_evaluations (one item per question, each with "
+        "question_id, criteria, explanation, strengths, improvement_areas, evidence_quotes), "
+        "interview_summary, strengths, improvement_areas, and recommendations (each insight with "
+        "text and answer_ids). Do not add any other fields."
     )
 
-    try:
-        from groq import Groq
+    from groq import Groq
 
-        client = Groq(
-            api_key=settings.groq_api_key.get_secret_value(),
-            # The Groq SDK adds /openai/v1 to this origin for resource requests.
-            base_url="https://api.groq.com",
-            timeout=30.0,
-        )
-        response = client.chat.completions.create(
-            model=settings.groq_model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": json.dumps(source, ensure_ascii=False)},
-            ],
-            response_format={
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "interview_evaluation",
-                    "strict": True,
-                    "schema": EvaluationDraft.model_json_schema(),
-                },
-            },
-            # Groq defaults to a short completion budget. GPT-OSS uses part of that
-            # budget for reasoning, so detailed multi-answer JSON reports can otherwise
-            # be cut off before required fields are emitted.
-            max_completion_tokens=MAX_EVALUATION_COMPLETION_TOKENS,
-            reasoning_effort="low",
-        )
-    except Exception as exc:  # Provider/network exceptions must not leak details to clients.
-        status, code, category = _provider_error_details(exc)
-        _log_evaluation_failure(
-            stage="provider_request",
-            category=category,
-            answer_count=len(answers),
-            exception_class=type(exc).__name__,
-            provider_status=status,
-            provider_code=code,
-        )
-        raise EvaluationGenerationFailed(
-            stage="provider_request", category=category
-        ) from exc
-
-    try:
-        content = response.choices[0].message.content if response.choices else None
-        if not content:
-            _log_evaluation_failure(
-                stage="response_parsing",
-                category="empty_provider_response",
-                answer_count=len(answers),
+    client = Groq(
+        api_key=settings.groq_api_key.get_secret_value(),
+        # The Groq SDK adds /openai/v1 to this origin for resource requests.
+        base_url="https://api.groq.com",
+        timeout=30.0,
+    )
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": json.dumps(source, ensure_ascii=False)},
+    ]
+    evaluation: EvaluationDraft | None = None
+    for attempt in range(1, MAX_EVALUATION_ATTEMPTS + 1):
+        try:
+            evaluation = _request_evaluation(client, settings, messages, answer_count=len(answers))
+            break
+        except EvaluationGenerationFailed as exc:
+            if attempt == MAX_EVALUATION_ATTEMPTS or exc.category not in _RETRYABLE_CATEGORIES:
+                raise
+            logger.info(
+                "Interview evaluation retrying after rejected structure attempt=%d category=%s",
+                attempt,
+                exc.category,
             )
-            raise EvaluationGenerationFailed(
-                stage="response_parsing", category="empty_provider_response"
-            )
-        evaluation = EvaluationDraft.model_validate_json(content)
-    except EvaluationGenerationFailed:
-        raise
-    except (ValidationError, ValueError, TypeError, IndexError, AttributeError) as exc:
-        _log_evaluation_failure(
-            stage="response_parsing",
-            category="invalid_structured_response",
-            answer_count=len(answers),
-            exception_class=type(exc).__name__,
-        )
-        raise EvaluationGenerationFailed(
-            stage="response_parsing", category="invalid_structured_response"
-        ) from exc
+    assert evaluation is not None
 
     answers_by_id = {str(answer.id): answer for answer in answers}
     actual_ids = [item.question_id for item in evaluation.answer_evaluations]

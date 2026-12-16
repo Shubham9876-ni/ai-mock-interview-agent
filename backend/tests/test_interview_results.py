@@ -658,3 +658,132 @@ def test_missing_groq_credentials_returns_service_unavailable(tmp_path) -> None:
         assert response.status_code == 503
 
     engine.dispose()
+
+
+class _SchemaRejected(Exception):
+    """Groq's 400 when its after-the-fact schema check rejects the report."""
+
+    def __init__(self) -> None:
+        self.status_code = 400
+        self.body = {
+            "error": {
+                "code": "json_validate_failed",
+                "message": "Generated JSON does not match the expected schema.",
+            }
+        }
+        super().__init__("schema check failed")
+
+
+def _groq_failing_first(attempts: list[dict], failure):
+    """Fail the first request with ``failure``, then answer like the normal fake."""
+    successful_groq = _fake_groq({"calls": 0})
+
+    class FirstAttemptFails:
+        def __init__(self, **_kwargs) -> None:
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+
+        def create(self, **kwargs):
+            attempts.append(kwargs)
+            if len(attempts) == 1:
+                return failure()
+            return successful_groq().chat.completions.create(**kwargs)
+
+    return FirstAttemptFails
+
+
+def test_report_rejected_by_groq_schema_check_is_requested_once_more(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    engine, client = _make_client(tmp_path)
+    attempts: list[dict] = []
+
+    def reject():
+        raise _SchemaRejected()
+
+    monkeypatch.setattr("groq.Groq", _groq_failing_first(attempts, reject))
+    with client:
+        _register_and_login(client, "schema-retry@example.test")
+        interview_id, _ = _make_completed_interview(client, engine)
+        response = client.post(f"/api/interviews/{interview_id}/evaluation")
+
+        assert response.status_code == 200
+        assert len(attempts) == 2
+        assert attempts[0]["messages"] == attempts[1]["messages"]
+        assert "category=provider_structured_output_rejected" in caplog.text
+        assert ANSWER_TEXT not in caplog.text
+        with SessionLocal(bind=engine) as session:
+            assert session.scalar(select(func.count(EvaluationReport.id))) == 1
+    engine.dispose()
+
+
+def test_report_missing_a_required_field_is_requested_once_more(tmp_path, monkeypatch) -> None:
+    engine, client = _make_client(tmp_path)
+    attempts: list[dict] = []
+
+    def incomplete():
+        # The shape seen live: the interview-level fields are left out.
+        message = SimpleNamespace(content=json.dumps({"answer_evaluations": []}), refusal=None)
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    monkeypatch.setattr("groq.Groq", _groq_failing_first(attempts, incomplete))
+    with client:
+        _register_and_login(client, "missing-field-retry@example.test")
+        interview_id, _ = _make_completed_interview(client, engine)
+        response = client.post(f"/api/interviews/{interview_id}/evaluation")
+
+        assert response.status_code == 200
+        assert len(attempts) == 2
+    engine.dispose()
+
+
+def test_repeated_structure_failures_stop_after_two_attempts(tmp_path, monkeypatch) -> None:
+    engine, client = _make_client(tmp_path)
+    counter = {"calls": 0}
+    monkeypatch.setattr("groq.Groq", _fake_groq(counter, invalid_structured_response=True))
+    with client:
+        _register_and_login(client, "structure-twice@example.test")
+        interview_id, _ = _make_completed_interview(client, engine)
+        response = client.post(f"/api/interviews/{interview_id}/evaluation")
+
+        assert response.status_code == 502
+        assert counter["calls"] == 2
+        assert client.get(f"/api/interviews/{interview_id}/evaluation").status_code == 404
+    engine.dispose()
+
+
+def test_ungrounded_evidence_is_not_retried(tmp_path, monkeypatch) -> None:
+    engine, client = _make_client(tmp_path)
+    counter = {"calls": 0}
+    monkeypatch.setattr("groq.Groq", _fake_groq(counter, invalid_evidence=True))
+    with client:
+        _register_and_login(client, "evidence-once@example.test")
+        interview_id, _ = _make_completed_interview(client, engine)
+        response = client.post(f"/api/interviews/{interview_id}/evaluation")
+
+        assert response.status_code == 502
+        assert counter["calls"] == 1
+    engine.dispose()
+
+
+def test_evaluation_prompt_names_every_required_report_field(tmp_path, monkeypatch) -> None:
+    engine, client = _make_client(tmp_path)
+    request_args: dict[str, object] = {}
+    monkeypatch.setattr("groq.Groq", _fake_groq({"calls": 0}, request_args=request_args))
+    with client:
+        _register_and_login(client, "prompt-fields@example.test")
+        interview_id, _ = _make_completed_interview(client, engine)
+        assert client.post(f"/api/interviews/{interview_id}/evaluation").status_code == 200
+
+    system_prompt = request_args["messages"][0]["content"]
+    for field in (
+        "answer_evaluations",
+        "interview_summary",
+        "strengths",
+        "improvement_areas",
+        "recommendations",
+        "evidence_quotes",
+        "answer_ids",
+    ):
+        assert field in system_prompt
+    assert "Do not add any other fields" in system_prompt
+    engine.dispose()

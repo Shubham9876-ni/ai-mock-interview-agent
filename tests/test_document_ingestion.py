@@ -152,6 +152,27 @@ def test_unlabelled_standalone_title_and_common_jd_headings_are_supported():
     assert jd.qualifications == ["Experience with SQL."]
 
 
+@pytest.mark.parametrize(
+    "heading",
+    ["Core Responsibilities", "Roles and Responsibilities", "Main responsibilities:", "## Job Responsibilities"],
+)
+def test_responsibility_heading_variants_capture_plain_sentence_lines(heading):
+    # A JD from a real session: section headings with plain sentences, no bullets.
+    jd = parse_job_description(
+        "ML Engineer Role Description\n"
+        "Summary\n"
+        "This role partners closely with data scientists across the company.\n"
+        f"{heading}\n"
+        "Train and evaluate models using Python and PyTorch for classification tasks.\n"
+        "Package models as FastAPI services and deploy them with Docker."
+    )
+
+    assert jd.responsibilities == [
+        "Train and evaluate models using Python and PyTorch for classification tasks.",
+        "Package models as FastAPI services and deploy them with Docker.",
+    ]
+
+
 def test_unheaded_jd_bullets_are_retained_as_verbatim_evidence():
     jd = parse_job_description(
         "Senior Backend Engineer\n- Python\n- SQL\n- Build and maintain APIs"

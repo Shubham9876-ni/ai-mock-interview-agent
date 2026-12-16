@@ -24,6 +24,38 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 FOLLOWUP_LIMIT = 2
+# The follow-up check runs while the candidate waits for the bot's reply, so it
+# is bounded: one attempt, a short timeout, and the interview simply moves on
+# if Groq is slow, rate limited or unavailable.
+FOLLOWUP_TIMEOUT_SECONDS = 6.0
+FOLLOWUP_MAX_COMPLETION_TOKENS = 300
+
+# A short reply that explicitly asks to move on ("Next question, please",
+# "Can we move on?", "Skip this one"). It is still saved as the answer, but it
+# is not sent for a follow-up: asking a follow-up after it makes the candidate
+# repeat themselves.
+_SKIP_REQUEST = re.compile(
+    r"\b(?:next question|next one|move on|moving on|skip(?:\s+(?:this|that|it))?)\b",
+    re.IGNORECASE,
+)
+_SKIP_REQUEST_MAX_WORDS = 8
+
+
+def is_skip_request(transcript: str) -> bool:
+    """Whether a candidate turn is only a short request to move to the next question."""
+    words = re.findall(r"[a-z0-9']+", transcript.casefold())
+    return 0 < len(words) <= _SKIP_REQUEST_MAX_WORDS and bool(_SKIP_REQUEST.search(transcript))
+
+
+def low_latency_reasoning_effort(model: str) -> str | None:
+    """Groq reasoning effort for interview replies, or None if the model has none.
+
+    The GPT-OSS models reason before answering (Groq's default effort is
+    "medium"), and those reasoning tokens add latency and count against the
+    tokens-per-minute limit. Short spoken interview turns need little
+    reasoning. Other models reject the parameter, so it is only set here.
+    """
+    return "low" if model.startswith("openai/gpt-oss") else None
 _STAGE_ORDER = {
     "introduction": 0,
     "resume_based": 1,
@@ -212,7 +244,13 @@ def _followup_decision(
     if settings.groq_api_key is None:
         return None
     try:
-        client = Groq(api_key=settings.groq_api_key.get_secret_value())
+        client = Groq(
+            api_key=settings.groq_api_key.get_secret_value(),
+            timeout=FOLLOWUP_TIMEOUT_SECONDS,
+            max_retries=0,
+        )
+        effort = low_latency_reasoning_effort(settings.groq_model)
+        options: dict[str, Any] = {"reasoning_effort": effort} if effort else {}
         result = client.chat.completions.create(
             model=settings.groq_model,
             messages=[
@@ -235,15 +273,19 @@ def _followup_decision(
             ],
             response_format={"type": "json_object"},
             temperature=0.1,
-            max_tokens=180,
+            # Reasoning models spend part of this budget thinking; too small a
+            # budget silently returns no JSON (and so never a follow-up).
+            max_completion_tokens=FOLLOWUP_MAX_COMPLETION_TOKENS,
+            **options,
         )
         payload = json.loads(result.choices[0].message.content or "{}")
         followup = payload.get("follow_up_question")
         if payload.get("needs_follow_up") is True and isinstance(followup, str):
             followup = followup.strip()
             return followup[:1000] if followup else None
-    except Exception:
+    except Exception as exc:
         # Provider failure must not lose the candidate's answer or block the interview.
+        logger.warning("voice_followup_check_failed error={}", type(exc).__name__)
         return None
     return None
 
@@ -330,7 +372,7 @@ def handle_candidate_turn(
     session.flush()
 
     followup = None
-    if interview.current_followup_count < FOLLOWUP_LIMIT:
+    if interview.current_followup_count < FOLLOWUP_LIMIT and not is_skip_request(text):
         followup = followup_decider(settings, current, text)
     if followup:
         interview.current_followup_count += 1
@@ -344,6 +386,13 @@ def handle_candidate_turn(
             prompt=followup,
         )
 
+    return _advance_to_next_question(session, interview, user_id, answer.id)
+
+
+def _advance_to_next_question(
+    session: Session, interview: InterviewSession, user_id: UUID, answer_id: UUID
+) -> TurnOutcome:
+    """Move past the current question and build the instruction for what comes next."""
     interview.current_question_id = None
     interview.current_followup_count = 0
     session.flush()
@@ -364,7 +413,7 @@ def handle_candidate_turn(
     else:
         instruction = "Briefly acknowledge the answer and continue the interview naturally."
     prompt = state.current_question.question_text if state.current_question is not None else None
-    return TurnOutcome(state, instruction, answer.id, prompt=prompt)
+    return TurnOutcome(state, instruction, answer_id, prompt=prompt)
 
 
 def get_live_state(session: Session, *, interview_id: UUID, user_id: UUID) -> LiveInterviewState:
@@ -451,6 +500,40 @@ def append_voice_continuation(interview_id: UUID, answer_id: UUID, transcript: s
         session.commit()
         logger.info("voice_timing answer_continuation_saved")
         return True
+
+
+def skip_unheard_followup(
+    interview_id: UUID, answer_id: UUID, transcript: str
+) -> TurnOutcome | None:
+    """Move on when the candidate asks for the next question over a pending follow-up.
+
+    Used when the bot's follow-up was cut off before the candidate heard it and
+    the candidate then asked to move on. Their words are added to the answer
+    they belong to, and the interview advances instead of repeating the
+    follow-up. Returns None (nothing changed) when no follow-up is pending.
+    """
+    from backend.app.db.session import SessionLocal, get_engine
+
+    text = transcript.strip()
+    if not text:
+        return None
+    with SessionLocal(bind=get_engine()) as session:
+        interview = session.get(InterviewSession, interview_id, with_for_update=True)
+        answer = session.get(InterviewAnswer, answer_id)
+        if (
+            interview is None
+            or interview.interview_status != "in_progress"
+            or interview.current_followup_count == 0
+            or answer is None
+            or answer.interview_id != interview_id
+            or answer.question_id != interview.current_question_id
+        ):
+            session.rollback()
+            return None
+        answer.answer_text = f"{answer.answer_text} {text}"
+        outcome = _advance_to_next_question(session, interview, interview.user_id, answer.id)
+        logger.info("voice_timing pending_followup_skipped")
+        return outcome
 
 
 def complete_voice_interview(interview_id: UUID) -> None:

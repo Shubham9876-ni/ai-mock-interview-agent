@@ -713,3 +713,62 @@ def test_phase2_to_phase3_end_to_end_with_mocked_groq(tmp_path):
     result = generate_interview_questions(resume, profile, jd, client=client)
     assert [item.question_id for item in result] == ["Q01", "Q02"]
     assert result[1].supporting_resume_evidence[0] in resume.sections["Projects"]
+
+
+def test_json_object_fallback_states_the_field_contract(source_data):
+    """When strict mode fails, the retry must name the exact fields to return."""
+    import httpx
+    from groq import BadRequestError
+
+    resume, profile, jd = source_data
+    expected = InterviewQuestionBatch(questions=grounded_questions())
+    calls = []
+
+    def create(**kwargs):
+        calls.append(kwargs)
+        if kwargs["response_format"]["type"] == "json_schema":
+            raise BadRequestError(
+                "max completion tokens reached before generating a valid document",
+                response=httpx.Response(400, request=httpx.Request("POST", "https://api.groq.com")),
+                body=None,
+            )
+        message = SimpleNamespace(content=expected.model_dump_json(), refusal=None)
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+
+    result = generate_interview_questions(
+        resume, profile, jd, client=client, model="test-model", max_questions=8
+    )
+
+    assert len(result) == 4
+    assert [call["response_format"]["type"] for call in calls] == ["json_schema", "json_object"]
+    strict_system = calls[0]["messages"][0]["content"]
+    fallback_system = calls[1]["messages"][0]["content"]
+    assert fallback_system.startswith(strict_system)
+    for field in InterviewQuestion.model_fields:
+        assert f'"{field}"' in fallback_system
+    for value in (*QuestionCategory, *EvidenceType):
+        assert f'"{value.value}"' in fallback_system
+    # Source documents stay in the user message, never in the instructions.
+    assert calls[1]["messages"][1] == calls[0]["messages"][1]
+
+
+def test_model_chosen_field_names_are_counted_as_malformed(source_data):
+    """The shape seen without the contract: every item is rejected, none repaired."""
+    resume, _profile, jd = source_data
+    content = json.dumps(
+        {
+            "questions": [
+                {"question": "Tell me about yourself.", "evidence_type": "introduction_only"},
+                {"question": "Describe your dashboard.", "evidence_type": "resume_based"},
+            ]
+        }
+    )
+
+    questions, malformed = parse_question_items(content)
+
+    assert questions == [] and malformed == 2
+    with pytest.raises(InsufficientQuestionsError) as error:
+        validate_generated_questions(questions, resume, jd, max_questions=8, malformed_question_count=malformed)
+    assert error.value.rejection_categories == {"malformed_question": 2}

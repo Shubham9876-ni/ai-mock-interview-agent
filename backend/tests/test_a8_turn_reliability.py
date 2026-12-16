@@ -118,7 +118,8 @@ def _current_question(engine, interview_id, user_id) -> str | None:
 
 def _instruction(context: LLMContext) -> str:
     last = context.get_messages()[-1]
-    assert last["role"] == "system" and last["content"].startswith("A8_LIVE_INSTRUCTION:")
+    # Turn-level instructions use the developer role (see AGENTS.md).
+    assert last["role"] == "developer" and last["content"].startswith("A8_LIVE_INSTRUCTION:")
     return last["content"]
 
 
