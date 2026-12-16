@@ -8,6 +8,9 @@ from modules.document_ingestion import CandidateProfile, ResumeIngestion
 from modules.question_generation import InterviewQuestion
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+# Questions generated for every interview, the introduction included.
+INTERVIEW_QUESTION_COUNT = 5
+
 
 class QuestionGenerationRequest(BaseModel):
     """Resume and JD sources for grounded question generation."""
@@ -17,7 +20,8 @@ class QuestionGenerationRequest(BaseModel):
     resume: ResumeIngestion
     job_description: str = Field(min_length=1, max_length=50_000)
     interview_id: UUID | None = None
-    max_questions: int = Field(default=10, ge=1, le=12)
+    # Every interview has at most five questions, the introduction included.
+    max_questions: int = Field(default=INTERVIEW_QUESTION_COUNT, ge=1, le=INTERVIEW_QUESTION_COUNT)
 
     @model_validator(mode="after")
     def validate_resume_text(self) -> QuestionGenerationRequest:

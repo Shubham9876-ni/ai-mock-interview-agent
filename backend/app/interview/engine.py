@@ -197,6 +197,14 @@ def next_question(session: Session, *, interview_id: UUID, user_id: UUID) -> Liv
 
 
 CANDIDATE_QUESTIONS_PROMPT = "What questions do you have for me about the role or interview?"
+_QUESTION_IS_READ_OUT = (
+    " Do not ask, repeat, or hint at any question yourself: the next interview question is "
+    "read out word for word right after your sentence."
+)
+ACKNOWLEDGE_ONLY_INSTRUCTION = (
+    "In one short sentence, acknowledge the candidate's answer neutrally and specifically."
+    + _QUESTION_IS_READ_OUT
+)
 CANDIDATE_QUESTION_INSTRUCTION = (
     "The candidate has just replied to your invitation to ask questions. If they asked about "
     "the role, the team, or this interview, answer briefly and honestly using only the job "
@@ -221,6 +229,9 @@ class TurnOutcome:
     # The question or follow-up the bot is now told to ask, if any.
     prompt: str | None = None
     duplicate: bool = False
+    # Whether the voice layer reads ``prompt`` out word for word after the
+    # LLM's acknowledgement (the LLM itself is told not to ask it).
+    speak_prompt: bool = False
 
 
 def _fingerprint(interview_id: UUID, turn_key: str, transcript: str) -> str:
@@ -381,9 +392,10 @@ def handle_candidate_turn(
         state = _state(session, interview)
         return TurnOutcome(
             state,
-            f"Briefly acknowledge the candidate, then ask exactly this follow-up and wait: {followup}",
+            ACKNOWLEDGE_ONLY_INSTRUCTION,
             answer.id,
             prompt=followup,
+            speak_prompt=True,
         )
 
     return _advance_to_next_question(session, interview, user_id, answer.id)
@@ -397,23 +409,18 @@ def _advance_to_next_question(
     interview.current_followup_count = 0
     session.flush()
     state = next_question(session, interview_id=interview.id, user_id=user_id)
-    if state.current_question is not None:
-        if state.stage == "candidate_questions":
-            instruction = (
-                "Briefly acknowledge the candidate's last answer, then ask: "
-                + CANDIDATE_QUESTIONS_PROMPT
-            )
-        elif state.stage == "closing":
-            instruction = "Thank the candidate and say the mock interview is complete."
-        else:
-            instruction = (
-                "Briefly acknowledge the candidate, then ask exactly this next saved question and wait: "
-                + state.current_question.question_text
-            )
-    else:
+    speak_prompt = state.current_question is not None and state.stage != "closing"
+    if state.current_question is None:
         instruction = "Briefly acknowledge the answer and continue the interview naturally."
+    elif state.stage == "closing":
+        instruction = "Thank the candidate and say the mock interview is complete."
+    else:
+        # Saved questions and the candidate-questions prompt are read out word
+        # for word after this acknowledgement, so the spoken question is the
+        # one shown on screen.
+        instruction = ACKNOWLEDGE_ONLY_INSTRUCTION
     prompt = state.current_question.question_text if state.current_question is not None else None
-    return TurnOutcome(state, instruction, answer_id, prompt=prompt)
+    return TurnOutcome(state, instruction, answer_id, prompt=prompt, speak_prompt=speak_prompt)
 
 
 def get_live_state(session: Session, *, interview_id: UUID, user_id: UUID) -> LiveInterviewState:
@@ -552,7 +559,15 @@ def complete_voice_interview(interview_id: UUID) -> None:
         )
 
 
-def initial_voice_instruction(interview_id: UUID) -> str | None:
+@dataclass(frozen=True)
+class OpeningTurn:
+    """The bot's first turn: what the LLM says, then the question read out."""
+
+    instruction: str
+    prompt: str | None = None
+
+
+def initial_voice_instruction(interview_id: UUID) -> OpeningTurn | None:
     """Mark or recover the current saved question before the bot speaks its opening."""
     from backend.app.db.session import SessionLocal, get_engine
 
@@ -562,10 +577,14 @@ def initial_voice_instruction(interview_id: UUID) -> str | None:
             return None
         state = next_question(session, interview_id=interview_id, user_id=interview.user_id)
         if state.current_question is None:
-            return "Welcome the candidate and ask what questions they have about the role."
+            return OpeningTurn("Welcome the candidate and ask what questions they have about the role.")
         if state.stage == "candidate_questions":
-            return "Welcome back. Ask: What questions do you have for me about the role or interview?"
-        return (
-            "Begin or resume the interview. Briefly welcome the candidate, then ask exactly this "
-            "saved question and wait: " + state.current_question.question_text
+            return OpeningTurn(
+                "In one short sentence, welcome the candidate back." + _QUESTION_IS_READ_OUT,
+                CANDIDATE_QUESTIONS_PROMPT,
+            )
+        return OpeningTurn(
+            "Begin or resume the interview. In one or two short sentences, welcome the candidate "
+            "and say the interview is starting." + _QUESTION_IS_READ_OUT,
+            state.current_question.question_text,
         )

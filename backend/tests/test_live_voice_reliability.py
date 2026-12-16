@@ -131,9 +131,15 @@ def _run_turns(
     *,
     processor: LiveInterviewTurnProcessor | None = None,
     timeline: VoiceTurnTimeline | None = None,
+    app_stop: bool = False,
 ) -> dict:
-    """Run frames through the real user aggregator (and optionally the turn processor)."""
-    result: dict = {"stopped": [], "started": 0, "context_frames": []}
+    """Run frames through the real user aggregator (and optionally the turn processor).
+
+    ``app_stop`` uses the app's own end-of-answer rule (a silence wait). Otherwise
+    a scripted Smart Turn verdict ends turns at once, which keeps tests of the
+    turn processor fast.
+    """
+    result: dict = {"stopped": [], "stop_times": [], "started": 0, "context_frames": []}
 
     async def main() -> None:
         context = LLMContext()
@@ -142,7 +148,11 @@ def _run_turns(
             user_params=LLMUserAggregatorParams(
                 user_turn_strategies=UserTurnStrategies(
                     start=pipeline_module.user_turn_strategies(SETTINGS).start,
-                    stop=[TurnAnalyzerUserTurnStopStrategy(turn_analyzer=ScriptedSmartTurn(verdicts))],
+                    stop=(
+                        pipeline_module.user_turn_strategies(SETTINGS).stop
+                        if app_stop
+                        else [TurnAnalyzerUserTurnStopStrategy(turn_analyzer=ScriptedSmartTurn(verdicts))]
+                    ),
                 )
             ),
         )
@@ -151,6 +161,7 @@ def _run_turns(
         @user_aggregator.event_handler("on_user_turn_stopped")
         async def record_stop(_aggregator, _strategy, message) -> None:
             result["stopped"].append(message.content)
+            result["stop_times"].append(time.monotonic())
 
         @user_aggregator.event_handler("on_user_turn_started")
         async def record_start(_aggregator, _strategy) -> None:
@@ -254,7 +265,10 @@ def test_completed_turn_reaches_the_turn_processor_and_delivers_the_next_instruc
     assert _current_question(engine, interview_id, user_id) == Q2
     last = result["context"].get_messages()[-1]
     assert last["role"] == "developer"
-    assert last["content"].startswith(INSTRUCTION_PREFIX) and Q2 in last["content"]
+    assert last["content"].startswith(INSTRUCTION_PREFIX)
+    # The LLM only acknowledges; the saved question is read out word for word.
+    assert Q2 not in last["content"]
+    assert processor.take_prompt_to_read() == Q2
     assert timeline.turn_id == "t1"
 
 
@@ -302,36 +316,43 @@ def test_turn_id_is_shared_whichever_side_reports_the_turn_first() -> None:
     assert timeline.turn_received() == "t3"
 
 
-# --- 4. Endpointing: pauses, long answers, late final transcripts --------------
+# --- 4. Endpointing: the interviewer waits for 2 seconds of silence ----------
+
+SILENCE = SETTINGS.voice_turn_silence_secs
 
 
-def test_short_pause_inside_an_answer_does_not_end_the_turn() -> None:
+def test_pause_shorter_than_the_silence_wait_keeps_one_answer() -> None:
     async def pause_then_finish(send) -> None:
         await send(VADUserStartedSpeakingFrame(start_secs=0.2))
         await send(_said("I built a dashboard"))
-        await send(_vad_stop(SETTINGS.voice_vad_stop_secs))  # brief pause
-        await asyncio.sleep(0.4)
+        await send(_vad_stop(SETTINGS.voice_vad_stop_secs))
+        await asyncio.sleep(SILENCE - 0.8)  # a thinking pause
         await send(VADUserStartedSpeakingFrame(start_secs=0.2))
         await send(_said("for the sales team", finalized=True))
         await send(_vad_stop(SETTINGS.voice_vad_stop_secs))
+        await asyncio.sleep(SILENCE + 0.3)
 
-    result = _run_turns([INCOMPLETE, COMPLETE], pause_then_finish)
+    result = _run_turns([], pause_then_finish, app_stop=True)
 
     assert result["stopped"] == ["I built a dashboard for the sales team"]
 
 
-def test_normal_end_of_answer_ends_the_turn_promptly() -> None:
-    timings: dict[str, float] = {}
+def test_answer_ends_only_after_the_full_silence_wait() -> None:
+    marks: dict[str, float] = {}
 
     async def finish(send) -> None:
         await send(VADUserStartedSpeakingFrame(start_secs=0.2))
         await send(_said("I used Python and SQL", finalized=True))
-        timings["stop"] = time.monotonic()
+        # VAD reports the stop voice_vad_stop_secs after speech actually ended.
+        marks["speech_end"] = time.monotonic() - SETTINGS.voice_vad_stop_secs
         await send(_vad_stop(SETTINGS.voice_vad_stop_secs))
+        await asyncio.sleep(SILENCE + 0.4)
 
-    result = _run_turns([COMPLETE], finish)
+    result = _run_turns([], finish, app_stop=True)
 
     assert result["stopped"] == ["I used Python and SQL"]
+    silence = result["stop_times"][0] - marks["speech_end"]
+    assert SILENCE - 0.05 <= silence < SILENCE + 0.4
 
 
 def test_long_answer_with_several_pauses_stays_one_turn() -> None:
@@ -340,7 +361,6 @@ def test_long_answer_with_several_pauses_stays_one_turn() -> None:
         "then I designed the schema",
         "after that I wrote the API",
         "and finally I added tests",
-        "and deployed it with Docker",
     ]
 
     async def long_answer(send) -> None:
@@ -348,34 +368,33 @@ def test_long_answer_with_several_pauses_stays_one_turn() -> None:
             await send(VADUserStartedSpeakingFrame(start_secs=0.2))
             await send(_said(part, finalized=index == len(parts) - 1))
             await send(_vad_stop(SETTINGS.voice_vad_stop_secs))
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(0.6)
+        await asyncio.sleep(SILENCE)
 
-    result = _run_turns([INCOMPLETE] * (len(parts) - 1) + [COMPLETE], long_answer)
+    result = _run_turns([], long_answer, app_stop=True)
 
     assert result["stopped"] == [" ".join(parts)]
 
 
-@pytest.mark.parametrize(
-    ("stop_secs", "expected_turns"),
-    [
-        # The old 0.6 s (>= Deepgram's 0.35 s p99) left no wait for the final
-        # transcript, so its last words became a separate turn.
-        (0.6, ["I built a dashboard", "for sales"]),
-        # The configured value keeps the answer whole.
-        (SETTINGS.voice_vad_stop_secs, ["I built a dashboard for sales"]),
-    ],
-)
-def test_late_final_transcript_is_kept_in_the_same_answer(stop_secs, expected_turns) -> None:
+def test_late_final_transcript_is_kept_in_the_same_answer() -> None:
     async def late_tail(send) -> None:
         await send(VADUserStartedSpeakingFrame(start_secs=0.2))
         await send(_said("I built a dashboard"))
-        await send(_vad_stop(stop_secs))
-        await asyncio.sleep(0.07)  # Deepgram's finalized tail arrives a little later.
+        await send(_vad_stop(SETTINGS.voice_vad_stop_secs))
+        await asyncio.sleep(0.3)  # Deepgram's finalized tail arrives later.
         await send(_said("for sales", finalized=True))
+        await asyncio.sleep(SILENCE)
 
-    result = _run_turns([COMPLETE, COMPLETE], late_tail)
+    result = _run_turns([], late_tail, app_stop=True)
 
-    assert result["stopped"] == expected_turns
+    assert result["stopped"] == ["I built a dashboard for sales"]
+
+
+def test_silence_wait_is_two_seconds_including_the_vad_delay() -> None:
+    strategy = pipeline_module.user_turn_strategies(SETTINGS).stop[0]
+
+    assert SETTINGS.voice_turn_silence_secs == 2.0
+    assert strategy._user_speech_timeout + SETTINGS.voice_vad_stop_secs == pytest.approx(2.0)
 
 
 def test_configured_vad_stop_leaves_time_for_the_final_transcript() -> None:
@@ -461,7 +480,7 @@ def test_skip_request_moves_on_without_a_followup_call(voice_db) -> None:
 
     assert calls == []
     assert state.current_question is not None and state.current_question.question_text == Q2
-    assert instruction is not None and Q2 in instruction
+    assert instruction == engine_module.ACKNOWLEDGE_ONLY_INSTRUCTION
     assert _answers(engine, interview_id) == [(Q1, "Next question, please.")]
 
 
@@ -500,7 +519,7 @@ def test_next_question_over_an_unheard_followup_moves_on(voice_db, monkeypatch) 
 
     assert _current_question(engine, interview_id, user_id) == Q2
     assert _answers(engine, interview_id) == [(Q1, "I studied computing Next question, please.")]
-    assert Q2 in context.get_messages()[-1]["content"]
+    assert processor.take_prompt_to_read() == Q2
 
 
 def test_next_question_over_an_unheard_main_question_does_not_skip_it(voice_db) -> None:
@@ -569,8 +588,22 @@ def test_question_change_is_reported_once_for_the_browser(voice_db) -> None:
 
     asyncio.run(_process(processor, _context_with_user_turn(LLMContext(), "I studied computing")))
 
-    assert processor.take_question_changed() is True
-    assert processor.take_question_changed() is False
+    assert processor.take_question_changed() == {"followup_count": 0, "followup_prompt": None}
+    assert processor.take_question_changed() is None
+
+
+def test_followup_text_is_sent_to_the_browser(voice_db, monkeypatch) -> None:
+    """Follow-ups are not saved questions, so their text goes with the update."""
+    _engine, interview_id, _user_id = voice_db
+    monkeypatch.setattr(engine_module, "_followup_decision", lambda *_: "Which tools did you use?")
+    processor = _direct_processor(interview_id)
+
+    asyncio.run(_process(processor, _context_with_user_turn(LLMContext(), "I studied computing")))
+
+    assert processor.take_question_changed() == {
+        "followup_count": 1,
+        "followup_prompt": "Which tools did you use?",
+    }
 
 
 # --- 2. Groq request settings and prompt size ----------------------------------
@@ -653,3 +686,112 @@ def test_bot_starting_to_speak_triggers_the_question_display_callback() -> None:
     )
 
     assert calls == ["started"]
+
+
+# --- The spoken question is the saved question --------------------------------
+
+
+def _reader_output(processor: LiveInterviewTurnProcessor, frames: list[Frame]) -> list[Frame]:
+    reader = pipeline_module.QuestionReader(processor)
+    received: list[Frame] = []
+
+    async def run() -> None:
+        out, _up = await run_test(reader, frames_to_send=frames, expected_down_frames=None)
+        received.extend(out)
+
+    asyncio.run(run())
+    return received
+
+
+def test_saved_question_is_read_out_word_for_word_after_the_reply(voice_db) -> None:
+    from pipecat.frames.frames import (
+        LLMFullResponseEndFrame,
+        LLMTextFrame,
+        TTSSpeakFrame,
+    )
+
+    _engine, interview_id, _user_id = voice_db
+    processor = _direct_processor(interview_id)
+    asyncio.run(_process(processor, _context_with_user_turn(LLMContext(), "I studied computing")))
+
+    frames = _reader_output(processor, [LLMTextFrame("Thanks, that is clear."), LLMFullResponseEndFrame()])
+
+    spoken = [frame for frame in frames if isinstance(frame, TTSSpeakFrame)]
+    assert [frame.text for frame in spoken] == [Q2]
+    # After the acknowledgement, never before it.
+    assert frames.index(spoken[0]) > next(
+        index for index, frame in enumerate(frames) if isinstance(frame, LLMFullResponseEndFrame)
+    )
+    assert processor.take_prompt_to_read() is None  # read once
+
+
+def test_interrupted_reply_does_not_read_out_the_question(voice_db) -> None:
+    from pipecat.frames.frames import (
+        InterruptionFrame,
+        LLMFullResponseEndFrame,
+        TTSSpeakFrame,
+    )
+
+    _engine, interview_id, _user_id = voice_db
+    processor = _direct_processor(interview_id)
+    asyncio.run(_process(processor, _context_with_user_turn(LLMContext(), "I studied computing")))
+
+    frames = _reader_output(processor, [InterruptionFrame(), LLMFullResponseEndFrame()])
+
+    assert not [frame for frame in frames if isinstance(frame, TTSSpeakFrame)]
+
+
+def test_acknowledgement_alone_does_not_count_as_hearing_the_question(voice_db) -> None:
+    engine, interview_id, user_id = voice_db
+    processor = _direct_processor(interview_id)
+    context = LLMContext()
+
+    async def scenario() -> None:
+        await _process(processor, _context_with_user_turn(context, "I studied computing"))
+        # The acknowledgement finished, but the question turn was cut off.
+        processor.assistant_turn_finished("Thanks, that is clear.", interrupted=False)
+        processor.assistant_turn_finished("Tell me", interrupted=True)
+        await _process(processor, _context_with_user_turn(context, "and data science"))
+
+    asyncio.run(scenario())
+
+    assert _answers(engine, interview_id) == [(Q1, "I studied computing and data science")]
+    assert _current_question(engine, interview_id, user_id) == Q2
+    assert processor.take_prompt_to_read() == Q2
+
+
+def test_question_turn_spoken_in_full_counts_as_heard(voice_db) -> None:
+    engine, interview_id, _user_id = voice_db
+    processor = _direct_processor(interview_id)
+    context = LLMContext()
+
+    async def scenario() -> None:
+        await _process(processor, _context_with_user_turn(context, "I studied computing"))
+        processor.assistant_turn_finished("Thanks, that is clear.", interrupted=False)
+        processor.assistant_turn_finished(Q2, interrupted=False)
+        await _process(processor, _context_with_user_turn(context, "I built a Flask API"))
+
+    asyncio.run(scenario())
+
+    assert _answers(engine, interview_id) == [
+        (Q1, "I studied computing"),
+        (Q2, "I built a Flask API"),
+    ]
+
+
+def test_llm_timeout_drops_the_pending_question() -> None:
+    processor = LiveInterviewTurnProcessor(interview_id=None, settings=SETTINGS)  # type: ignore[arg-type]
+    processor.read_after_reply("Tell me about your Python project.")
+
+    processor.discard_prompt_to_read()
+
+    assert processor.take_prompt_to_read() is None
+
+
+def test_opening_reads_the_first_saved_question(voice_db) -> None:
+    _engine, interview_id, _user_id = voice_db
+
+    opening = engine_module.initial_voice_instruction(interview_id)
+
+    assert opening is not None and opening.prompt == Q1
+    assert Q1 not in opening.instruction

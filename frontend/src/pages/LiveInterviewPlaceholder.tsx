@@ -12,7 +12,15 @@ import type { Interview, LiveInterviewState, LiveInterviewStage } from "../types
 import { getErrorMessage } from "../utils/errors";
 import { mapTransportState, type VoiceUiStatus } from "../utils/voiceStatus";
 import { isInterviewClosed, shouldFinishLiveSession } from "../utils/liveCompletion";
-import { createLatestRequestGate, isQuestionChangedMessage, livePollIntervalMs, sameLiveState } from "../utils/liveQuestionSync";
+import {
+  createLatestRequestGate,
+  followupFromMessage,
+  followupToShow,
+  isQuestionChangedMessage,
+  livePollIntervalMs,
+  sameLiveState,
+  type SpokenFollowup,
+} from "../utils/liveQuestionSync";
 import WebcamMonitoringPanel, { type WebcamMonitoringPanelHandle } from "../components/interview/WebcamMonitoringPanel";
 
 const API_ORIGIN = (import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000").replace(/\/$/, "");
@@ -36,6 +44,7 @@ export default function LiveInterviewPlaceholder() {
   const [interview, setInterview] = useState<Interview | null>(null);
   const [questionCount, setQuestionCount] = useState(0);
   const [liveState, setLiveState] = useState<LiveInterviewState | null>(null);
+  const [spokenFollowup, setSpokenFollowup] = useState<SpokenFollowup | null>(null);
   const [clockNow, setClockNow] = useState(() => Date.now());
   const [loading, setLoading] = useState(true);
   const [starting, setStarting] = useState(false);
@@ -187,7 +196,10 @@ export default function LiveInterviewPlaceholder() {
           onBotStoppedSpeaking: () => setBotSpeaking(false),
           onServerMessage: (data: unknown) => {
             // Sent when the interviewer starts speaking a new question.
-            if (isQuestionChangedMessage(data)) void refreshLiveState(data.turn_id);
+            if (isQuestionChangedMessage(data)) {
+              setSpokenFollowup(followupFromMessage(data));
+              void refreshLiveState(data.turn_id);
+            }
           },
           onBotInterrupted: () => {
             setBotSpeaking(false);
@@ -291,7 +303,13 @@ export default function LiveInterviewPlaceholder() {
           <div className="mt-4 h-2 overflow-hidden rounded-full bg-teal-100"><div className="h-full rounded-full bg-teal-700 transition-all" style={{ width: `${liveState.total_questions ? Math.min(100, (liveState.questions_asked / liveState.total_questions) * 100) : 0}%` }} /></div>
           <p className="mt-4 text-xs font-semibold uppercase tracking-wide text-slate-400">Current question</p>
           <p className="mt-2 text-base leading-7 text-slate-800">{liveState.current_question?.question_text ?? "The current question will appear when the voice session starts."}</p>
-          {liveState.followup_count > 0 && <p className="mt-2 text-xs text-slate-500">Follow-up {liveState.followup_count} of 2</p>}
+          {liveState.followup_count > 0 && (() => {
+            const followup = followupToShow(liveState, spokenFollowup);
+            return <div className="mt-3 rounded-xl border border-teal-200 bg-white/70 px-4 py-3">
+              <p className="text-xs font-semibold uppercase tracking-wide text-teal-800">Follow-up {liveState.followup_count} of 2</p>
+              {followup && <p className="mt-1 text-base leading-7 text-slate-800">{followup}</p>}
+            </div>;
+          })()}
         </section>}
         <div className="flex flex-col items-center rounded-2xl border border-slate-200 bg-slate-50 px-5 py-9 text-center">
           <div className={`grid h-16 w-16 place-items-center rounded-2xl ${status === "connected" ? "bg-emerald-100 text-emerald-700" : "bg-white text-slate-500 shadow-sm"}`}>

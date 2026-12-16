@@ -7,6 +7,32 @@ export const QUESTION_CHANGED_MESSAGE = "interview_question_changed";
 export interface QuestionChangedMessage {
   type: typeof QUESTION_CHANGED_MESSAGE;
   turn_id: string;
+  /** Follow-up number now being asked (0 for a saved question). */
+  followup_count?: number;
+  /** Text of the follow-up being asked; follow-ups are not saved questions. */
+  followup_prompt?: string | null;
+}
+
+/** A follow-up the interviewer started asking, shown under the saved question. */
+export interface SpokenFollowup {
+  followupCount: number;
+  text: string;
+}
+
+/** The follow-up carried by a server message, or null for a saved question. */
+export function followupFromMessage(message: QuestionChangedMessage): SpokenFollowup | null {
+  const text = typeof message.followup_prompt === "string" ? message.followup_prompt.trim() : "";
+  const count = typeof message.followup_count === "number" ? message.followup_count : 0;
+  return text && count > 0 ? { followupCount: count, text } : null;
+}
+
+/**
+ * The follow-up to display: only while the backend reports the same follow-up
+ * number, so a stale follow-up never stays on screen after the interview moves on.
+ */
+export function followupToShow(state: LiveInterviewState | null, spoken: SpokenFollowup | null): string | null {
+  if (!state || !spoken || state.followup_count === 0) return null;
+  return state.followup_count === spoken.followupCount ? spoken.text : null;
 }
 
 export function isQuestionChangedMessage(data: unknown): data is QuestionChangedMessage {

@@ -135,12 +135,32 @@ class LiveInterviewTurnProcessor(FrameProcessor):
         self._instruction: str | None = None
         self._unheard_answer_id: UUID | None = None
         self._unheard_prompt: str | None = None
+        # Whether ``_unheard_prompt`` is read out word for word (not by the LLM).
+        self._unheard_prompt_read_out = False
+        # The question to read out after the LLM's next reply, if any.
+        self._prompt_to_read: str | None = None
         # What the browser must show next, sent when the bot starts saying it.
         self._question_update: dict[str, object] | None = None
 
     def mark_question_changed(self) -> None:
         """Record that the browser should refresh the question (e.g. the opening)."""
         self._question_update = {"followup_count": 0, "followup_prompt": None}
+
+    def read_after_reply(self, prompt: str | None) -> None:
+        """Read ``prompt`` out after the LLM's next reply (used for the opening)."""
+        self._prompt_to_read = prompt.strip() if prompt and prompt.strip() else None
+
+    def take_prompt_to_read(self) -> str | None:
+        """The question to read out now that the LLM's reply ended (then reset)."""
+        prompt, self._prompt_to_read = self._prompt_to_read, None
+        return prompt
+
+    def discard_prompt_to_read(self) -> None:
+        """Drop a pending read-out (the candidate interrupted, or the LLM failed).
+
+        The question stays unheard, so it is read out after the next reply.
+        """
+        self._prompt_to_read = None
 
     def take_question_changed(self) -> dict[str, object] | None:
         """The question update since the last call, if any (then reset).
@@ -158,9 +178,16 @@ class LiveInterviewTurnProcessor(FrameProcessor):
         """
         if self._unheard_answer_id is None:
             return
-        if not interrupted or prompt_was_spoken(self._unheard_prompt, spoken_text):
+        if self._unheard_prompt_read_out:
+            # The acknowledgement and the question are separate assistant
+            # turns; only the turn that actually spoke the question counts.
+            heard = prompt_was_spoken(self._unheard_prompt, spoken_text)
+        else:
+            heard = not interrupted or prompt_was_spoken(self._unheard_prompt, spoken_text)
+        if heard:
             self._unheard_answer_id = None
             self._unheard_prompt = None
+            self._unheard_prompt_read_out = False
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
@@ -192,6 +219,9 @@ class LiveInterviewTurnProcessor(FrameProcessor):
                 self._save_turn(" ".join(new_texts), turn_id), "save_interview_turn"
             )
             await asyncio.shield(self._work)
+            # Read the question out after the reply, also when the candidate
+            # spoke over it last time (it is then still unheard).
+            self._prompt_to_read = self._unheard_prompt if self._unheard_prompt_read_out else None
 
         self._processed_user_messages -= trim_history(context, self._max_history_messages)
         if self._instruction:
@@ -242,6 +272,7 @@ class LiveInterviewTurnProcessor(FrameProcessor):
             self._instruction = outcome.instruction
         self._unheard_answer_id = outcome.answer_id
         self._unheard_prompt = outcome.prompt
+        self._unheard_prompt_read_out = bool(outcome.prompt and outcome.speak_prompt)
         if outcome.prompt:
             followup_count = outcome.state.followup_count
             self._question_update = {

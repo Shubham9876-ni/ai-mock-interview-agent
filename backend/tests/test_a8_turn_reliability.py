@@ -213,7 +213,8 @@ def test_interruption_during_saving_keeps_instruction_and_answer_together(voice_
 
     forwarded = [frame for frame in frames if isinstance(frame, LLMContextFrame)]
     assert [frame.context for frame in forwarded] == [second]
-    assert Q2 in _instruction(second)
+    assert _instruction(second)
+    assert processor.take_prompt_to_read() == Q2
     assert _answers(engine, interview_id) == [(Q1, "I studied computer science at university")]
     assert _current_question(engine, interview_id, user_id) == Q2
 
@@ -243,7 +244,9 @@ def test_speech_over_an_unheard_next_question_stays_with_the_previous_answer(voi
 
     assert _answers(engine, interview_id) == [(Q1, "I am a backend developer who also enjoys testing")]
     assert _current_question(engine, interview_id, user_id) == Q2
-    assert Q2 in _instruction(second)
+    assert _instruction(second)
+    # Q2 is still unheard, so it is read out again after the next reply.
+    assert processor.take_prompt_to_read() == Q2
 
 
 def test_answer_after_the_next_question_was_heard_is_saved_for_that_question(voice_db) -> None:

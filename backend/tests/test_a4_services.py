@@ -209,3 +209,22 @@ def test_question_service_logs_provider_status_without_error_body(
     assert "exception_type=APIStatusError" in caplog.text
     assert "provider_status=400" in caplog.text
     assert "PRIVATE_PROVIDER_BODY" not in caplog.text
+
+
+
+def test_every_interview_requests_at_most_five_questions() -> None:
+    from pydantic import ValidationError as SchemaValidationError
+
+    from backend.app.schemas.questions import INTERVIEW_QUESTION_COUNT, QuestionGenerationRequest
+
+    fields = QuestionGenerationRequest.model_fields["max_questions"]
+    assert INTERVIEW_QUESTION_COUNT == 5
+    assert fields.default == 5
+    request = {
+        "resume": {"source_document": "resume.txt", "raw_text": "x", "sections": {}, "chunks": []},
+        "job_description": "Build data systems",
+    }
+    assert QuestionGenerationRequest.model_validate(request).max_questions == 5
+    with pytest.raises(SchemaValidationError) as error:
+        QuestionGenerationRequest.model_validate({**request, "max_questions": 6})
+    assert [item["loc"] for item in error.value.errors()] == [("max_questions",)]

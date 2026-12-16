@@ -8,6 +8,7 @@ import backend.app.voice.session_manager as session_manager_module
 import pytest
 from backend.app.auth.passwords import hash_password
 from backend.app.core.config import Settings
+from backend.app.interview.engine import OpeningTurn as engine_opening
 from backend.app.db.base import Base
 from backend.app.db.session import SessionLocal, create_database_engine, get_db
 from backend.app.main import create_app
@@ -295,7 +296,10 @@ def test_pipeline_construction_uses_deepgram_groq_cartesia_cascade(
     monkeypatch.setattr(
         pipeline_module,
         "initial_voice_instruction",
-        lambda _interview_id: "Begin the prepared mock interview now and ask the first saved question.",
+        lambda _interview_id: engine_opening(
+            "Begin the prepared mock interview now and welcome the candidate.",
+            "How did you validate your pipeline?",
+        ),
     )
     completed = []
     monkeypatch.setattr(pipeline_module, "complete_voice_interview", completed.append)
@@ -336,10 +340,11 @@ def test_pipeline_construction_uses_deepgram_groq_cartesia_cascade(
         assert type(processors[4]).__name__ == "VoiceTimingProcessor"
         assert type(processors[5]).__name__ == "FakeLLM"
         assert type(processors[6]).__name__ == "VoiceTimingProcessor"
-        assert type(processors[7]).__name__ == "FakeTTS"
-        assert processors[8] == "transport.output"
-        assert type(processors[9]).__name__ == "VoiceTimingProcessor"
-        assert processors[10].__class__ is FakeAggregators
+        assert type(processors[7]).__name__ == "QuestionReader"
+        assert type(processors[8]).__name__ == "FakeTTS"
+        assert processors[9] == "transport.output"
+        assert type(processors[10]).__name__ == "VoiceTimingProcessor"
+        assert processors[11].__class__ is FakeAggregators
         # VAD stop is Pipecat's recommended 0.2 s; Deepgram endpointing is separate.
         assert captured["vad_params"]["params"].stop_secs == 0.2
         deepgram_settings = captured["services"]["FakeSTT"]["settings"].values
@@ -379,7 +384,12 @@ def test_pipeline_construction_uses_deepgram_groq_cartesia_cascade(
         await notify()
         await notify()
         assert captured["server_messages"] == [
-            {"type": "interview_question_changed", "turn_id": "t0"}
+            {
+                "type": "interview_question_changed",
+                "turn_id": "t0",
+                "followup_count": 0,
+                "followup_prompt": None,
+            }
         ]
         await runtime.runner.cancel()
         await runtime.task

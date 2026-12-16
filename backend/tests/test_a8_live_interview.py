@@ -13,6 +13,7 @@ from backend.app.interview.engine import (
     LiveInterviewNotFound,
     end_interview,
     get_live_state,
+    handle_candidate_turn,
     next_question,
     process_candidate_turn,
 )
@@ -99,7 +100,7 @@ def test_followups_are_relevant_and_limited_to_two_per_main_question(live_db) ->
     next_question(session, interview_id=interview.id, user_id=owner.id)
     decide = lambda *_: "What specific step did you take?"
     for turn in range(2):
-        state, instruction = process_candidate_turn(
+        outcome = handle_candidate_turn(
             session,
             interview_id=interview.id,
             user_id=owner.id,
@@ -107,10 +108,11 @@ def test_followups_are_relevant_and_limited_to_two_per_main_question(live_db) ->
             settings=Settings(_env_file=None),
             followup_decider=decide,
         )
-        assert state.followup_count == turn + 1
-        assert "What specific step did you take?" in (instruction or "")
+        assert outcome.state.followup_count == turn + 1
+        # The follow-up is read out word for word after the acknowledgement.
+        assert outcome.prompt == "What specific step did you take?" and outcome.speak_prompt
 
-    state, instruction = process_candidate_turn(
+    outcome = handle_candidate_turn(
         session,
         interview_id=interview.id,
         user_id=owner.id,
@@ -118,10 +120,11 @@ def test_followups_are_relevant_and_limited_to_two_per_main_question(live_db) ->
         settings=Settings(_env_file=None),
         followup_decider=decide,
     )
+    state = outcome.state
     assert state.followup_count == 0
     assert state.current_question is not None
     assert state.current_question.category == "resume_based"
-    assert "Tell me about your Python project." in (instruction or "")
+    assert outcome.prompt == "Tell me about your Python project." and outcome.speak_prompt
 
 
 def test_transcript_persistence_is_idempotent_after_reconnect(live_db) -> None:

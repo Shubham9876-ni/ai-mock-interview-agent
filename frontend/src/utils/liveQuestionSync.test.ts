@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import type { LiveInterviewState } from "../types/api";
 import {
   createLatestRequestGate,
+  followupFromMessage,
+  followupToShow,
   isQuestionChangedMessage,
   livePollIntervalMs,
   sameLiveState,
@@ -50,5 +52,24 @@ describe("live question sync", () => {
     const newerEventRefresh = gate.begin();
     expect(gate.isLatest(newerEventRefresh)).toBe(true);
     expect(gate.isLatest(olderPoll)).toBe(false);
+  });
+
+  it("shows the spoken follow-up only while the backend is on that follow-up", () => {
+    const spoken = followupFromMessage({
+      type: "interview_question_changed",
+      turn_id: "t4",
+      followup_count: 1,
+      followup_prompt: "Which metric did you use?",
+    });
+    expect(spoken).toEqual({ followupCount: 1, text: "Which metric did you use?" });
+    expect(followupToShow(state({ followup_count: 1 }), spoken)).toBe("Which metric did you use?");
+    // The interview moved on to a saved question or a second follow-up.
+    expect(followupToShow(state({ followup_count: 0 }), spoken)).toBeNull();
+    expect(followupToShow(state({ followup_count: 2 }), spoken)).toBeNull();
+  });
+
+  it("treats a saved-question message as clearing the follow-up", () => {
+    expect(followupFromMessage({ type: "interview_question_changed", turn_id: "t5", followup_count: 0, followup_prompt: null })).toBeNull();
+    expect(followupFromMessage({ type: "interview_question_changed", turn_id: "t0" })).toBeNull();
   });
 });

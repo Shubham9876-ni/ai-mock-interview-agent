@@ -50,6 +50,9 @@ from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
 from pipecat.turns.user_start.min_words_user_turn_start_strategy import (
     MinWordsUserTurnStartStrategy,
 )
+from pipecat.turns.user_stop.speech_timeout_user_turn_stop_strategy import (
+    SpeechTimeoutUserTurnStopStrategy,
+)
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.workers.runner import WorkerRunner
 
@@ -89,17 +92,23 @@ def interviewer_llm_settings(settings: Settings, system_instruction: str) -> Gro
 
 
 def user_turn_strategies(settings: Settings) -> UserTurnStrategies:
-    """Turn start strategies that keep barge-in but ignore short noises and echo.
+    """When a candidate's turn starts and when it is finished.
 
-    Pipecat's default starts a user turn (and interrupts the bot) on any
+    Start: Pipecat's default starts a user turn (and interrupts the bot) on any
     detected voice. While the bot speaks, that also fires on a "yes" or
     "mm-hm", on coughs, and on speaker echo. Here an interruption needs
     ``voice_interrupt_min_words`` transcribed words while the bot is speaking,
-    and one word otherwise. Stop strategies stay at Pipecat's default (Smart
-    Turn), which decides when an answer is finished.
+    and one word otherwise.
+
+    Stop: an answer is finished only after ``voice_turn_silence_secs`` of
+    silence (VAD's own stop delay included); speaking again restarts the wait.
+    Smart Turn, Pipecat's default, could end a turn 0.2 s into a thinking
+    pause, so the interviewer replied while the candidate was still answering.
     """
+    user_speech_timeout = max(0.0, settings.voice_turn_silence_secs - settings.voice_vad_stop_secs)
     return UserTurnStrategies(
-        start=[MinWordsUserTurnStartStrategy(min_words=settings.voice_interrupt_min_words)]
+        start=[MinWordsUserTurnStartStrategy(min_words=settings.voice_interrupt_min_words)],
+        stop=[SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=user_speech_timeout)],
     )
 
 
@@ -172,6 +181,29 @@ class VoiceTimingProcessor(FrameProcessor):
             self._interrupted = True
             timeline.mark("assistant_output_interrupted")
         await self.push_frame(frame, direction)
+
+
+class QuestionReader(FrameProcessor):
+    """Read the interview question out word for word after the LLM's reply.
+
+    The LLM only acknowledges the answer. The saved question (or follow-up) is
+    then spoken from its saved text, so the voice always matches the question
+    on screen. Placed between the LLM and TTS.
+    """
+
+    def __init__(self, turn_processor: LiveInterviewTurnProcessor) -> None:
+        super().__init__()
+        self._turn_processor = turn_processor
+
+    async def process_frame(self, frame, direction):
+        await super().process_frame(frame, direction)
+        if isinstance(frame, InterruptionFrame):
+            self._turn_processor.discard_prompt_to_read()
+        await self.push_frame(frame, direction)
+        if isinstance(frame, LLMFullResponseEndFrame) and direction == FrameDirection.DOWNSTREAM:
+            prompt = self._turn_processor.take_prompt_to_read()
+            if prompt:
+                await self.push_frame(TTSSpeakFrame(prompt))
 
 
 class VoiceProviderConfigurationError(RuntimeError):
@@ -281,6 +313,7 @@ async def start_interview_pipeline(
             VoiceTimingProcessor(timeline, "request"),
             llm,
             VoiceTimingProcessor(timeline, "llm"),
+            QuestionReader(turn_processor),
             tts,
             transport.output(),
             VoiceTimingProcessor(timeline, "tts", notify_question_changed),
@@ -304,6 +337,8 @@ async def start_interview_pipeline(
         # added to the same answer (the reply was not heard), and the bot then
         # retries the same instruction.
         timeline.mark("groq_request_timed_out")
+        # "Could you say that again?" must not be followed by a new question.
+        turn_processor.discard_prompt_to_read()
         await worker.queue_frames([TTSSpeakFrame(LLM_TIMEOUT_NOTICE)])
 
     @worker.rtvi.event_handler("on_client_ready")
@@ -313,8 +348,11 @@ async def start_interview_pipeline(
         # answer's instruction replaces it instead of leaving it in context.
         apply_instruction(
             llm_context,
-            opening or "Begin the prepared mock interview now and ask one saved question at a time.",
+            opening.instruction
+            if opening
+            else "Begin the prepared mock interview now and ask one saved question at a time.",
         )
+        turn_processor.read_after_reply(opening.prompt if opening else None)
         turn_processor.mark_question_changed()
         timeline.mark("opening_instruction_ready")
         await worker.queue_frames([LLMRunFrame()])
