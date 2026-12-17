@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { ArrowLeft, CalendarDays, Check, Clock3, FileText, Trash2 } from "lucide-react";
+import { ArrowLeft, CalendarDays, Camera, Check, Clock3, FileText, Trash2 } from "lucide-react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import {
   deleteInterview,
@@ -13,6 +13,9 @@ import {
 } from "../api/interviews";
 import { Alert, Button, LoadingState, PageHeading, StatusBadge } from "../components/common/ui";
 import { QuestionCard } from "../components/interview/QuestionCard";
+import { getWebcamStats } from "../api/webcam";
+import type { WebcamStats } from "../api/webcam";
+import { formatDuration, summarizeWebcam } from "../utils/webcamReport";
 import type { Interview, InterviewAnswer, InterviewEvaluation, PersistedQuestion } from "../types/api";
 import { formatDate, getErrorMessage } from "../utils/errors";
 
@@ -23,6 +26,8 @@ export default function InterviewDetails() {
   const [questions, setQuestions] = useState<PersistedQuestion[]>([]);
   const [answers, setAnswers] = useState<InterviewAnswer[]>([]);
   const [evaluation, setEvaluation] = useState<InterviewEvaluation | null>(null);
+  // undefined: still loading or failed to load; null: webcam monitoring was not used.
+  const [webcam, setWebcam] = useState<WebcamStats | null | undefined>(undefined);
   const [answerDrafts, setAnswerDrafts] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -34,15 +39,17 @@ export default function InterviewDetails() {
       getInterviewQuestions(interviewId),
       listInterviewAnswers(interviewId),
       getInterviewEvaluation(interviewId).catch(() => null),
+      getWebcamStats(interviewId).catch(() => undefined),
     ]), [interviewId]);
   useEffect(() => {
     let active = true;
-    refresh().then(([item, list, savedAnswers, report]) => {
+    refresh().then(([item, list, savedAnswers, report, webcamStats]) => {
       if (!active) return;
       setInterview(item);
       setQuestions(list.questions);
       setAnswers(savedAnswers);
       setEvaluation(report);
+      setWebcam(webcamStats);
     }).catch((reason) => { if (active) setError(getErrorMessage(reason)); }).finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [refresh]);
@@ -112,7 +119,7 @@ export default function InterviewDetails() {
               {evaluation ? "Update report" : "Generate report"}
             </Button>
           </div>
-          {evaluation?.evaluation_data.rubric_version === "a9-v2" && <EvaluationReportPanel evaluation={evaluation} />}
+          {evaluation?.evaluation_data.rubric_version === "a9-v2" && <EvaluationReportPanel evaluation={evaluation} webcam={webcam} />}
           {evaluation && evaluation.evaluation_data.rubric_version !== "a9-v2" && <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm leading-6 text-amber-950">This saved report uses the previous per-answer scoring format and may count multiple turns for one question separately. Generate an updated report to consolidate each question and refresh candidate and role details.</div>}
           {!evaluation && answers.length === 0 && <p className="mt-4 text-sm text-slate-500">Save at least one answer before requesting an evaluation.</p>}
         </section>}
@@ -133,7 +140,7 @@ const CRITERION_LABELS = {
   communication_quality: "Communication quality",
 } as const;
 
-function EvaluationReportPanel({ evaluation }: { evaluation: InterviewEvaluation }) {
+function EvaluationReportPanel({ evaluation, webcam }: { evaluation: InterviewEvaluation; webcam: WebcamStats | null | undefined }) {
   const data = evaluation.evaluation_data;
   const hasDetailedRubric = data.rubric_version === "a9-v1" || data.rubric_version === "a9-v2";
   const answerEvaluations = hasDetailedRubric ? data.answer_evaluations ?? [] : [];
@@ -201,7 +208,28 @@ function EvaluationReportPanel({ evaluation }: { evaluation: InterviewEvaluation
       <p className="mt-2 text-xs leading-5 text-slate-500">Filler counts reflect words present in stored transcripts. Speech timing and delivery patterns are not inferred when timing data is missing.</p>
     </div>}
 
+    <WebcamAnalysis webcam={webcam} />
+
     <p className="border-t border-slate-100 pt-4 text-xs leading-5 text-slate-500">{data.decision_scope ?? "This report is for interview practice feedback and is not a hiring decision."}</p>
+  </div>;
+}
+
+function WebcamAnalysis({ webcam }: { webcam: WebcamStats | null | undefined }) {
+  const heading = <h3 className="flex items-center gap-2 text-sm font-semibold text-slate-800"><Camera size={16} />Webcam analysis</h3>;
+  if (webcam === undefined) return <div>{heading}<p className="mt-2 text-sm text-slate-500">Webcam results could not be loaded.</p></div>;
+  if (webcam === null || webcam.monitoring_duration_seconds <= 0) {
+    return <div>{heading}<p className="mt-2 text-sm text-slate-500">Webcam monitoring was not used in this interview.</p></div>;
+  }
+  const summary = summarizeWebcam(webcam);
+  return <div>
+    {heading}
+    <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+      <SpeechMetric label="Monitoring duration" value={formatDuration(summary.monitoringSeconds)} detail="Time the webcam was analysed" />
+      <SpeechMetric label="Face visible" value={summary.faceVisiblePercent === null ? "Unavailable" : `${summary.faceVisiblePercent}%`} detail={`${formatDuration(summary.faceSeconds)} with a face, ${formatDuration(summary.noFaceSeconds)} without`} />
+      <SpeechMetric label="Multiple-face events" value={`${summary.multipleFaceEvents}`} detail={summary.multipleFaceOffsets.length ? `At ${summary.multipleFaceOffsets.map(formatDuration).join(", ")} into monitoring` : "No other person observed"} />
+      <SpeechMetric label="Mostly facing" value={summary.directions[0] ? summary.directions[0].direction.replace(/^./, (letter) => letter.toUpperCase()) : "Unavailable"} detail={summary.directions.length ? summary.directions.map((item) => `${item.direction} ${item.percent}%`).join(" · ") : "No head direction measured"} />
+    </div>
+    <p className="mt-2 text-xs leading-5 text-slate-500">Approximate, sampled observations of face presence and head direction. No images were stored, and these figures are not part of the practice score.</p>
   </div>;
 }
 

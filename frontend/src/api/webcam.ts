@@ -1,3 +1,4 @@
+import axios from "axios";
 import { apiClient } from "./client";
 
 export interface LookingAwayInterval {
@@ -76,4 +77,15 @@ export async function stopWebcamMonitoring(sessionId: string): Promise<WebcamSta
     `/interviews/webcam/sessions/${sessionId}/stop`,
   );
   return response.data;
+}
+
+/** Final webcam totals for an interview, or null when monitoring was never used. */
+export async function getWebcamStats(interviewId: string): Promise<WebcamStats | null> {
+  try {
+    const response = await apiClient.get<WebcamStats>(`/interviews/${interviewId}/webcam`);
+    return response.data;
+  } catch (reason) {
+    if (axios.isAxiosError(reason) && reason.response?.status === 404) return null;
+    throw reason;
+  }
 }
