@@ -18,12 +18,20 @@ MAX_FRAME_DIMENSION = 640
 # mouth below it (positive y), and both lie behind the nose tip (positive z).
 # The order is: eye on the image's left, eye on the image's right, nose tip,
 # mouth corner on the image's left, mouth corner on the image's right.
+#
+# Units are millimetres for an average adult face. YuNet marks eye CENTRES, so
+# the eyes are 63 mm apart (interpupillary distance), not the ~90 mm between
+# the outer eye corners. The nose tip is 36 mm below the eye line and the
+# mouth corners 50 mm apart, 72 mm below it. The eyes sit about 30 mm and the
+# mouth corners about 28 mm behind the nose tip. An earlier model used outer
+# eye-corner widths with a shallow nose, so a small nose offset (or a sideways
+# head tilt) became a large turn: a face looking at the camera read as ~38°.
 FACE_MODEL_POINTS = (
-    (-225.0, -170.0, 135.0),
-    (225.0, -170.0, 135.0),
+    (-31.5, -36.0, 30.0),
+    (31.5, -36.0, 30.0),
     (0.0, 0.0, 0.0),
-    (-150.0, 150.0, 125.0),
-    (150.0, 150.0, 125.0),
+    (-25.0, 36.0, 28.0),
+    (25.0, 36.0, 28.0),
 )
 # Angles beyond this are not plausible for a face YuNet can still detect, so
 # such a pose solution is reported as unknown rather than as a direction.
@@ -143,7 +151,12 @@ def estimate_head_pose(
             return None
         rotation_matrix, _ = cv2.Rodrigues(rotation_vector)
         angles = cv2.RQDecomp3x3(rotation_matrix)[0]
-        pitch, yaw = float(angles[0]), float(angles[1])
+        # Measure the head against the line of sight to the camera, not the
+        # camera's optical axis: a face off to one side of the frame that looks
+        # straight at the camera is turned by exactly its viewing angle.
+        tx, ty, tz = (float(value) for value in translation.ravel())
+        pitch = float(angles[0]) + math.degrees(math.atan2(ty, tz))
+        yaw = float(angles[1]) - math.degrees(math.atan2(tx, tz))
         if not (math.isfinite(pitch) and math.isfinite(yaw)):
             return None
         if abs(pitch) > MAX_PLAUSIBLE_ANGLE_DEGREES or abs(yaw) > MAX_PLAUSIBLE_ANGLE_DEGREES:

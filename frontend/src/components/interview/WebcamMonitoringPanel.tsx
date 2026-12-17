@@ -1,6 +1,6 @@
 import axios from "axios";
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
-import { Camera, CameraOff, Eye, LoaderCircle, ShieldCheck, Users } from "lucide-react";
+import { Camera, CameraOff, LoaderCircle, ShieldCheck, Users } from "lucide-react";
 import {
   getWebcamClientSessionId,
   startWebcamMonitoring,
@@ -198,7 +198,6 @@ const WebcamMonitoringPanel = forwardRef<WebcamMonitoringPanelHandle, Props>(fun
         <div className="flex items-center justify-between gap-3"><span className="text-slate-500">Face status</span><span className={`font-medium ${fresh && stats?.face_count === 0 ? "text-amber-700" : "text-slate-800"}`} aria-live="polite">{faceStatus}</span></div>
         <div className="flex items-center justify-between gap-3"><span className="flex items-center gap-1.5 text-slate-500"><Users size={15} />Multiple faces</span><span className={`font-medium ${multipleNow ? "text-amber-700" : "text-slate-800"}`}>{multipleNow ? `Observed now (${stats?.face_count})` : "Not observed now"}</span></div>
         <div className="flex items-center justify-between gap-3"><span className="text-slate-500">Approximate head direction</span><span className="font-medium capitalize text-slate-800">{fresh ? (stats?.head_direction ?? "Unknown") : "Unknown"}</span></div>
-        <div className="flex items-center justify-between gap-3"><span className="flex items-center gap-1.5 text-slate-500"><Eye size={15} />Looking-away duration</span><span className="font-medium text-slate-800">{formatSeconds(stats?.looking_away_duration_seconds ?? 0)}</span></div>
         <div className="flex items-center justify-between gap-3"><span className="text-slate-500">Monitoring duration</span><span className="font-medium text-slate-800">{formatSeconds(stats?.monitoring_duration_seconds ?? 0)}</span></div>
         <div className="flex items-center justify-between gap-3"><span className="text-slate-500">Face / no-face observed</span><span className="font-medium text-slate-800">{formatSeconds(stats?.face_detected_seconds ?? 0)} / {formatSeconds(stats?.no_face_seconds ?? 0)}</span></div>
         <div className="flex items-center justify-between gap-3"><span className="text-slate-500">Multiple-face events</span><span className="font-medium text-slate-800">{stats?.multiple_face_event_count ?? 0}</span></div>

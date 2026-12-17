@@ -139,7 +139,17 @@ CAMERA = np.asarray(
 )
 
 
-def _projected_landmarks(pitch: float = 0.0, yaw: float = 0.0, roll: float = 0.0) -> np.ndarray:
+# A face 400 mm from a 640 px camera: eye centres about 100 px apart, as in a
+# real laptop webcam frame.
+FACE_DISTANCE_MM = 400.0
+
+
+def _projected_landmarks(
+    pitch: float = 0.0,
+    yaw: float = 0.0,
+    roll: float = 0.0,
+    position: tuple[float, float, float] = (0.0, 0.0, FACE_DISTANCE_MM),
+) -> np.ndarray:
     """Project the face model rotated by known angles (degrees) into the image."""
     rotation = (
         cv2.Rodrigues(np.asarray([np.deg2rad(pitch), 0.0, 0.0]))[0]
@@ -149,7 +159,7 @@ def _projected_landmarks(pitch: float = 0.0, yaw: float = 0.0, roll: float = 0.0
     points, _ = cv2.projectPoints(
         np.asarray(FACE_MODEL_POINTS, dtype=np.float64),
         cv2.Rodrigues(rotation)[0],
-        np.asarray([0.0, 0.0, 1500.0]),
+        np.asarray(position, dtype=np.float64),
         CAMERA,
         np.zeros(4),
     )
@@ -213,8 +223,8 @@ def test_projected_head_turns_are_classified(pitch, yaw, expected) -> None:
     ("nose_dx", "nose_dy", "expected"),
     [
         # Candidate turns to their right: nose moves toward the image's left.
-        (-25, 0, "right"),
-        (25, 0, "left"),
+        (-40, 0, "right"),
+        (40, 0, "left"),
         (0, -20, "up"),
         (0, 28, "down"),
     ],
@@ -240,6 +250,41 @@ def test_landmark_noise_on_a_frontal_face_does_not_change_direction() -> None:
     }
 
     assert directions == {"center"}
+
+
+def _rotation_facing_camera(position: tuple[float, float, float]) -> np.ndarray:
+    """Rotation that points the face (model -z) straight at the camera."""
+    forward = -np.asarray(position, dtype=np.float64)
+    z_axis = -forward / np.linalg.norm(forward)
+    x_axis = np.cross([0.0, 1.0, 0.0], z_axis)
+    x_axis /= np.linalg.norm(x_axis)
+    return np.stack([x_axis, np.cross(z_axis, x_axis), z_axis], axis=1)
+
+
+@pytest.mark.parametrize("position", [(120.0, 0.0, 400.0), (-120.0, 0.0, 400.0), (0.0, 90.0, 400.0), (0.0, -90.0, 400.0)])
+def test_off_centre_face_looking_at_the_camera_is_center(position) -> None:
+    # The face sits to one side of the frame but turns to look at the lens; it
+    # must not read as looking away just because it is off the optical axis.
+    points, _ = cv2.projectPoints(
+        np.asarray(FACE_MODEL_POINTS, dtype=np.float64),
+        cv2.Rodrigues(_rotation_facing_camera(position))[0],
+        np.asarray(position, dtype=np.float64),
+        CAMERA,
+        np.zeros(4),
+    )
+    pose = estimate_head_pose(points.reshape(-1, 2), FRAME_WIDTH, FRAME_HEIGHT)
+
+    assert pose is not None
+    assert abs(pose[0]) < 1 and abs(pose[1]) < 1
+
+
+def test_real_frontal_face_with_head_tilt_is_center() -> None:
+    # YuNet landmarks measured on a real 640x480 webcam frame of a candidate
+    # facing the screen with the head tilted slightly sideways. The previous
+    # face model read this as a 38 degree turn to the right.
+    landmarks = [[293, 158], [402, 174], [327, 234], [282, 283], [374, 296]]
+
+    assert _direction(landmarks) == "center"
 
 
 def test_landmark_label_order_does_not_change_the_result() -> None:
