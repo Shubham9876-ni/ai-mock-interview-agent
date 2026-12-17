@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   captureLowResolutionJpeg,
+  faceStatusLabel,
   requestWebcamStream,
   stopWebcamStream,
   webcamPermissionError,
@@ -13,7 +14,7 @@ describe("webcam media helpers", () => {
     expect(webcamPermissionError(new DOMException("Denied", "NotAllowedError"))).toMatch(/voice practice can continue/i);
     expect(getUserMedia).toHaveBeenCalledWith({
       audio: false,
-      video: { width: { ideal: 320, max: 640 }, height: { ideal: 240, max: 480 }, facingMode: "user" },
+      video: { width: { ideal: 640, max: 640 }, height: { ideal: 480, max: 480 }, facingMode: "user" },
     });
   });
 
@@ -23,7 +24,7 @@ describe("webcam media helpers", () => {
     tracks.forEach((track) => expect(track.stop).toHaveBeenCalledOnce());
   });
 
-  it("creates a bounded low-resolution JPEG sample", async () => {
+  it("creates a JPEG sample bounded to 640 px wide", async () => {
     const blob = new Blob(["jpeg"], { type: "image/jpeg" });
     const drawImage = vi.fn();
     let encodedWidth = 0;
@@ -39,7 +40,19 @@ describe("webcam media helpers", () => {
       () => canvas,
     );
     expect(frame.type).toBe("image/jpeg");
-    expect(encodedWidth).toBe(320);
+    expect(encodedWidth).toBe(640);
     expect(drawImage).toHaveBeenCalledOnce();
+  });
+
+  it("labels the face status of a fresh sample, including several faces", () => {
+    expect(faceStatusLabel(0, 1_000, 2_000, 4_000)).toBe("No face detected");
+    expect(faceStatusLabel(1, 1_000, 2_000, 4_000)).toBe("Face detected");
+    expect(faceStatusLabel(2, 1_000, 2_000, 4_000)).toBe("2 faces detected");
+  });
+
+  it("does not show an old or missing sample as the current face status", () => {
+    expect(faceStatusLabel(1, 1_000, 6_000, 4_000)).toBe("Waiting for sample");
+    expect(faceStatusLabel(null, 1_000, 2_000, 4_000)).toBe("Waiting for sample");
+    expect(faceStatusLabel(1, null, 2_000, 4_000)).toBe("Waiting for sample");
   });
 });

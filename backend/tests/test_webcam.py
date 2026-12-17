@@ -19,6 +19,8 @@ from backend.app.interview.engine import end_interview
 from backend.app.models import InterviewSession, User, WebcamSession
 from backend.app.vision.frame_analyzer import (
     FACE_MODEL_POINTS,
+    FACE_SCORE_THRESHOLD,
+    MIN_FACE_WIDTH_PIXELS,
     FrameAnalysis,
     YuNetFrameAnalyzer,
     analyze_detections,
@@ -103,15 +105,21 @@ def test_invalid_or_oversized_frame_is_rejected() -> None:
         analyzer.analyze(b"not-an-image", yaw_threshold=25.0, pitch_threshold=20.0)
 
 
+def _row(x: float, y: float, width: float, height: float) -> list[float]:
+    """A detector row with a box of the given size and placeholder landmarks."""
+    return [x, y, width, height, *([0.0] * 10), 0.9]
+
+
 def test_multiple_face_detection_and_head_direction_thresholds() -> None:
-    rows = [[0.0] * 15, [0.0] * 15]
-    result = analyze_detections(rows, 320, 240)
+    rows = [_row(0, 0, 120, 150), _row(300, 40, 40, 50)]
+    result = analyze_detections(rows, 640, 480, pose_estimator=lambda *_args: (0.0, 30.0))
     assert result.face_count == 2
+    # Looking away cannot be attributed to the candidate when others are present.
     assert not result.looking_away
     single = analyze_detections(
-        [[0.0] * 15],
-        320,
-        240,
+        [_row(0, 0, 120, 150)],
+        640,
+        480,
         pose_estimator=lambda *_args: (0.0, 30.0),
     )
     assert single.head_direction == "right"
@@ -276,11 +284,44 @@ def test_invalid_landmarks_give_no_pose(landmarks) -> None:
 def test_detector_rows_with_missing_or_invalid_faces() -> None:
     assert analyze_detections(None, 320, 240) == FrameAnalysis(0, None, False)
     assert analyze_detections([], 320, 240) == FrameAnalysis(0, None, False)
-    assert analyze_detections([[0.0] * 15] * 2, 320, 240) == FrameAnalysis(2, None, False)
+    assert analyze_detections([_row(0, 0, 80, 90)] * 2, 320, 240) == FrameAnalysis(2, "unknown", False)
     # Too few values to hold the five landmarks.
-    assert analyze_detections([[0.0] * 10], 320, 240) == FrameAnalysis(1, "unknown", False)
+    assert analyze_detections([[0.0, 0.0, 80.0, 90.0, 0.0, 0.0]], 320, 240) == FrameAnalysis(
+        1, "unknown", False
+    )
     # Landmarks that cannot produce a pose are reported as unknown, not as a direction.
-    assert analyze_detections([[0.0] * 15], 320, 240) == FrameAnalysis(1, "unknown", False)
+    assert analyze_detections([_row(0, 0, 80, 90)], 320, 240) == FrameAnalysis(1, "unknown", False)
+    # Boxes narrower than a real face are noise and are not counted.
+    assert analyze_detections([_row(0, 0, MIN_FACE_WIDTH_PIXELS - 1, 20)], 320, 240) == FrameAnalysis(
+        0, None, False
+    )
+
+
+def test_small_background_face_still_counts_as_a_second_face() -> None:
+    candidate = _row(200, 100, 190, 260)
+    background = _row(500, 120, 50, 60)
+    result = analyze_detections([background, candidate], 640, 480)
+    assert result.face_count == 2
+
+
+def test_head_direction_comes_from_the_largest_face() -> None:
+    seen: list[list[list[float]]] = []
+
+    def pose(points, *_args):
+        seen.append(points)
+        return (0.0, 0.0)
+
+    small = [500, 120, 50, 60, *([1.0] * 10), 0.8]
+    large = [200, 100, 190, 260, *([2.0] * 10), 0.95]
+    result = analyze_detections([small, large], 640, 480, pose_estimator=pose)
+    assert result.head_direction == "center"
+    assert seen == [[[2.0, 2.0]] * 5]
+
+
+def test_detector_threshold_keeps_partly_hidden_faces() -> None:
+    # A turned or partly hidden second person scored about 0.67 at the old
+    # 320 px / 0.75 settings and about 0.85 at 640 px.
+    assert FACE_SCORE_THRESHOLD <= 0.7
 
 
 def test_frontal_detector_row_is_center_end_to_end() -> None:

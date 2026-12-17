@@ -30,6 +30,13 @@ FACE_MODEL_POINTS = (
 MAX_PLAUSIBLE_ANGLE_DEGREES = 80.0
 # Eyes closer together than this (in pixels) cannot give a usable pose.
 MIN_EYE_DISTANCE_PIXELS = 4.0
+# YuNet confidence needed for a detection to count as a face. A partly hidden
+# or turned second person in the background scores about 0.65-0.9 at 640 px,
+# so the old 0.75 cut-off at 320 px missed them; 0.7 at 640 px keeps them.
+FACE_SCORE_THRESHOLD = 0.7
+# Detections narrower than this (in pixels) are too small to be a real face in
+# a 640 px frame and are treated as noise.
+MIN_FACE_WIDTH_PIXELS = 16.0
 
 
 class FrameAnalysisError(ValueError):
@@ -155,13 +162,22 @@ def analyze_detections(
     pitch_threshold: float = 20.0,
     pose_estimator=estimate_head_pose,
 ) -> FrameAnalysis:
-    """Convert detector rows into face count and one approximate head direction."""
-    face_count = len(faces) if faces is not None else 0
+    """Convert detector rows into face count and one approximate head direction.
+
+    Rows narrower than ``MIN_FACE_WIDTH_PIXELS`` are ignored. With more than one
+    face, the head direction is that of the largest face (the candidate, who
+    sits closest to the camera), but looking away is not reported because it
+    cannot be attributed to the candidate with confidence.
+    """
+    rows = [
+        row
+        for row in (faces if faces is not None else [])
+        if len(row) < 4 or float(row[2]) >= MIN_FACE_WIDTH_PIXELS
+    ]
+    face_count = len(rows)
     if face_count == 0:
         return FrameAnalysis(0, None, False)
-    if face_count > 1:
-        return FrameAnalysis(face_count, None, False)
-    row = faces[0]
+    row = max(rows, key=lambda item: float(item[2]) * float(item[3]) if len(item) >= 4 else 0.0)
     if len(row) < 14:
         return FrameAnalysis(face_count, "unknown", False)
     points = [[float(row[index]), float(row[index + 1])] for index in range(4, 14, 2)]
@@ -172,7 +188,7 @@ def analyze_detections(
         yaw_threshold=yaw_threshold,
         pitch_threshold=pitch_threshold,
     )
-    return FrameAnalysis(face_count, direction, looking_away)
+    return FrameAnalysis(face_count, direction, looking_away and face_count == 1)
 
 
 class YuNetFrameAnalyzer:
@@ -186,7 +202,7 @@ class YuNetFrameAnalyzer:
 
             self._cv2 = cv2
             self._detector = cv2.FaceDetectorYN_create(
-                str(MODEL_PATH), "", (320, 320), 0.75, 0.3, 5000
+                str(MODEL_PATH), "", (320, 320), FACE_SCORE_THRESHOLD, 0.3, 5000
             )
             self._lock = Lock()
         except Exception as exc:

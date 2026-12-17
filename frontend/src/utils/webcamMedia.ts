@@ -23,7 +23,7 @@ export async function requestWebcamStream(
   }
   return request({
     audio: false,
-    video: { width: { ideal: 320, max: 640 }, height: { ideal: 240, max: 480 }, facingMode: "user" },
+    video: { width: { ideal: 640, max: 640 }, height: { ideal: 480, max: 480 }, facingMode: "user" },
   });
 }
 
@@ -38,7 +38,9 @@ export async function captureLowResolutionJpeg(
   if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
     throw new Error("The camera is still starting. Try again in a moment.");
   }
-  const maxWidth = 320;
+  // 640 px keeps a second, smaller face in the background large enough for the
+  // server's face detector; at 320 px such faces were often missed.
+  const maxWidth = 640;
   const ratio = Math.min(1, maxWidth / video.videoWidth);
   const canvas = createCanvas();
   canvas.width = Math.max(1, Math.round(video.videoWidth * ratio));
@@ -50,6 +52,24 @@ export async function captureLowResolutionJpeg(
     canvas.toBlob((blob) => {
       if (blob) resolve(blob);
       else reject(new Error("The browser could not encode a camera sample."));
-    }, "image/jpeg", 0.65);
+    }, "image/jpeg", 0.8);
   });
+}
+
+/**
+ * Face status for the latest analyzed sample. ``receivedAt`` is the browser's
+ * own clock when that result arrived, so server clock skew cannot affect it.
+ * A result older than ``staleAfterMs`` is not shown as current.
+ */
+export function faceStatusLabel(
+  faceCount: number | null | undefined,
+  receivedAt: number | null,
+  now: number,
+  staleAfterMs: number,
+): string {
+  if (faceCount == null || receivedAt == null) return "Waiting for sample";
+  if (now - receivedAt > staleAfterMs) return "Waiting for sample";
+  if (faceCount === 0) return "No face detected";
+  if (faceCount === 1) return "Face detected";
+  return `${faceCount} faces detected`;
 }

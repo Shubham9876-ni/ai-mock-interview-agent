@@ -1,3 +1,4 @@
+import axios from "axios";
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
 import { Camera, CameraOff, Eye, LoaderCircle, ShieldCheck, Users } from "lucide-react";
 import {
@@ -10,13 +11,18 @@ import type { WebcamStats } from "../../api/webcam";
 import { Alert, Button } from "../common/ui";
 import {
   captureLowResolutionJpeg,
+  faceStatusLabel,
   requestWebcamStream,
   stopWebcamStream,
   webcamPermissionError,
 } from "../../utils/webcamMedia";
 import { getErrorMessage } from "../../utils/errors";
 
-const SAMPLE_INTERVAL_MS = 2_000;
+// The next sample is taken this long after the previous one finishes, so
+// requests never overlap and the server's rate limit is never hit.
+const SAMPLE_INTERVAL_MS = 1_000;
+// A result older than this is not shown as the current face status.
+const STALE_AFTER_MS = 4_000;
 
 export interface WebcamMonitoringPanelHandle {
   stop: () => Promise<void>;
@@ -47,10 +53,19 @@ const WebcamMonitoringPanel = forwardRef<WebcamMonitoringPanelHandle, Props>(fun
   const [starting, setStarting] = useState(false);
   const [stats, setStats] = useState<WebcamStats | null>(null);
   const [error, setError] = useState("");
+  const [receivedAt, setReceivedAt] = useState<number | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!active) return undefined;
+    const clock = window.setInterval(() => setNow(Date.now()), 1_000);
+    return () => window.clearInterval(clock);
+  }, [active]);
 
   const clearCamera = useCallback(() => {
-    if (timerRef.current !== null) window.clearInterval(timerRef.current);
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
     timerRef.current = null;
+    setReceivedAt(null);
     stopWebcamStream(streamRef.current);
     streamRef.current = null;
     if (videoRef.current) videoRef.current.srcObject = null;
@@ -74,7 +89,7 @@ const WebcamMonitoringPanel = forwardRef<WebcamMonitoringPanelHandle, Props>(fun
 
   useEffect(() => () => {
     startRequestedStopRef.current = true;
-    if (timerRef.current !== null) window.clearInterval(timerRef.current);
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
     stopWebcamStream(streamRef.current);
     streamRef.current = null;
     if (serverActiveRef.current && sessionIdRef.current) {
@@ -84,18 +99,29 @@ const WebcamMonitoringPanel = forwardRef<WebcamMonitoringPanelHandle, Props>(fun
     }
   }, []);
 
-  const sample = useCallback(async () => {
+  const sample = useCallback(async function takeSample(): Promise<void> {
+    timerRef.current = null;
     if (processingRef.current || !videoRef.current || !sessionIdRef.current) return;
     processingRef.current = true;
     try {
       const frame = await captureLowResolutionJpeg(videoRef.current);
       const nextStats = await submitWebcamFrame(sessionIdRef.current, frame);
-      setStats(nextStats);
-      setError("");
+      if (!startRequestedStopRef.current) {
+        setStats(nextStats);
+        setReceivedAt(Date.now());
+        setNow(Date.now());
+        setError("");
+      }
     } catch (reason) {
-      setError(getErrorMessage(reason, "A webcam sample could not be analyzed. Monitoring can be stopped at any time."));
+      // A sample sent slightly early is rejected with 429; the next one will do.
+      if (!(axios.isAxiosError(reason) && reason.response?.status === 429)) {
+        setError(getErrorMessage(reason, "A webcam sample could not be analyzed. Monitoring can be stopped at any time."));
+      }
     } finally {
       processingRef.current = false;
+      if (!startRequestedStopRef.current && serverActiveRef.current && streamRef.current) {
+        timerRef.current = window.setTimeout(() => void takeSample(), SAMPLE_INTERVAL_MS);
+      }
     }
   }, []);
 
@@ -126,7 +152,6 @@ const WebcamMonitoringPanel = forwardRef<WebcamMonitoringPanelHandle, Props>(fun
         return;
       }
       setActive(true);
-      timerRef.current = window.setInterval(() => void sample(), SAMPLE_INTERVAL_MS);
       void sample();
     } catch (reason) {
       if (stream && stream !== streamRef.current) stopWebcamStream(stream);
@@ -142,12 +167,18 @@ const WebcamMonitoringPanel = forwardRef<WebcamMonitoringPanelHandle, Props>(fun
     }
   };
 
+  const fresh = active && receivedAt != null && now - receivedAt <= STALE_AFTER_MS;
+  const faceStatus = active
+    ? faceStatusLabel(stats?.face_count, receivedAt, now, STALE_AFTER_MS)
+    : "Camera off";
+  const multipleNow = fresh && stats?.face_count != null && stats.face_count > 1;
+
   return <section className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6" aria-labelledby="webcam-heading">
     <div className="flex flex-wrap items-start justify-between gap-4">
       <div>
         <div className="flex items-center gap-2 text-slate-900"><Camera size={19} /><h2 id="webcam-heading" className="text-lg font-semibold">Optional webcam monitoring</h2></div>
         <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-600">
-          If enabled, a low-resolution image sample is sent about every two seconds for face count and approximate head direction. The server analyzes each sample in memory and discards it; only numerical totals and event times are saved. These are objective observations and are not used to assess personality, honesty, confidence, or employability. Webcam monitoring is separate from voice and can stay off.
+          If enabled, a reduced-size image sample is sent about once per second for face count and approximate head direction. The server analyzes each sample in memory and discards it; only numerical totals and event times are saved. These are objective observations and are not used to assess personality, honesty, confidence, or employability. Webcam monitoring is separate from voice and can stay off.
         </p>
       </div>
       <span className={`inline-flex items-center gap-2 rounded-full px-3 py-1.5 text-xs font-semibold ${active ? "bg-emerald-50 text-emerald-700" : "bg-slate-100 text-slate-600"}`} role="status">
@@ -164,9 +195,9 @@ const WebcamMonitoringPanel = forwardRef<WebcamMonitoringPanelHandle, Props>(fun
         {!active && <div className="absolute inset-0 flex items-center justify-center gap-2 text-sm text-slate-300"><CameraOff size={18} />Camera preview is off</div>}
       </div>
       <div className="space-y-3 text-sm">
-        <div className="flex items-center justify-between gap-3"><span className="text-slate-500">Face status</span><span className="font-medium text-slate-800">{stats?.face_count == null ? "Waiting for sample" : stats.face_count === 0 ? "No face detected" : "Face detected"}</span></div>
-        <div className="flex items-center justify-between gap-3"><span className="flex items-center gap-1.5 text-slate-500"><Users size={15} />Multiple faces</span><span className="font-medium text-slate-800">{stats?.face_count != null && stats.face_count > 1 ? "Observed" : "Not observed"}</span></div>
-        <div className="flex items-center justify-between gap-3"><span className="text-slate-500">Approximate head direction</span><span className="font-medium capitalize text-slate-800">{stats?.head_direction ?? "Unknown"}</span></div>
+        <div className="flex items-center justify-between gap-3"><span className="text-slate-500">Face status</span><span className={`font-medium ${fresh && stats?.face_count === 0 ? "text-amber-700" : "text-slate-800"}`} aria-live="polite">{faceStatus}</span></div>
+        <div className="flex items-center justify-between gap-3"><span className="flex items-center gap-1.5 text-slate-500"><Users size={15} />Multiple faces</span><span className={`font-medium ${multipleNow ? "text-amber-700" : "text-slate-800"}`}>{multipleNow ? `Observed now (${stats?.face_count})` : "Not observed now"}</span></div>
+        <div className="flex items-center justify-between gap-3"><span className="text-slate-500">Approximate head direction</span><span className="font-medium capitalize text-slate-800">{fresh ? (stats?.head_direction ?? "Unknown") : "Unknown"}</span></div>
         <div className="flex items-center justify-between gap-3"><span className="flex items-center gap-1.5 text-slate-500"><Eye size={15} />Looking-away duration</span><span className="font-medium text-slate-800">{formatSeconds(stats?.looking_away_duration_seconds ?? 0)}</span></div>
         <div className="flex items-center justify-between gap-3"><span className="text-slate-500">Monitoring duration</span><span className="font-medium text-slate-800">{formatSeconds(stats?.monitoring_duration_seconds ?? 0)}</span></div>
         <div className="flex items-center justify-between gap-3"><span className="text-slate-500">Face / no-face observed</span><span className="font-medium text-slate-800">{formatSeconds(stats?.face_detected_seconds ?? 0)} / {formatSeconds(stats?.no_face_seconds ?? 0)}</span></div>

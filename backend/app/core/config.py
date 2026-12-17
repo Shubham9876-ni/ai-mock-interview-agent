@@ -58,7 +58,7 @@ class Settings(BaseSettings):
     database_url: str | None = None
 
     # Webcam frames are sampled, analyzed in memory, and immediately discarded.
-    webcam_sample_interval_seconds: float = Field(default=2.0, gt=0, le=30)
+    webcam_sample_interval_seconds: float = Field(default=1.0, gt=0, le=30)
     webcam_look_away_yaw_degrees: float = Field(default=25.0, gt=0, le=90)
     webcam_look_away_pitch_degrees: float = Field(default=20.0, gt=0, le=90)
     webcam_look_away_confirmation_seconds: float = Field(default=4.0, gt=0, le=60)
